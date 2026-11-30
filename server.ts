@@ -1435,17 +1435,17 @@ async function ensureMobileCompatibleMp4(
     return inputPath;
   }
 
-  // Skip heavy CPU software re-encoding for medium/large files (VP9/AV1) so downloads start immediately
+  // Skip heavy CPU software re-encoding ONLY if huge (>60MB or >120s); if non-MP4 (e.g. .mkv/.webm), still fast-remux to .mp4
   const tooLargeToTranscode =
     !videoCompatible &&
-    ((inputStat && inputStat.size > 25 * 1024 * 1024) || probe.durationSec > 60);
-  if (tooLargeToTranscode) {
+    ((inputStat && inputStat.size > 60 * 1024 * 1024) || probe.durationSec > 120);
+  if (tooLargeToTranscode && isMp4Container && audioCompatible) {
     return inputPath;
   }
 
   const outputPath = path.join(tmpdir, "mobile_ready.mp4");
 
-  const buildArgs = (forceEncodeVideo: boolean, forceEncodeAudio: boolean): string[] => {
+  const buildArgs = (forceEncodeVideo: boolean, forceEncodeAudio: boolean, copyIncompatibleVideo = false): string[] => {
     const args: string[] = [
       "-y",
       "-i",
@@ -1458,7 +1458,7 @@ async function ensureMobileCompatibleMp4(
       "-dn",
     ];
 
-    if (!forceEncodeVideo && videoCompatible) {
+    if (!forceEncodeVideo && (videoCompatible || copyIncompatibleVideo)) {
       args.push("-c:v", "copy");
       if (needsHvc1Tag) {
         args.push("-tag:v", "hvc1");
@@ -1503,11 +1503,11 @@ async function ensureMobileCompatibleMp4(
   };
 
   try {
-    await runFfmpegCommand(buildArgs(false, false), probe.durationSec, onProgress, registerChild);
+    await runFfmpegCommand(buildArgs(false, false, tooLargeToTranscode), probe.durationSec, onProgress, registerChild);
   } catch {
     // Fallback: re-encode both streams to guarantee clean H.264/AAC MP4
     await fsp.rm(outputPath, { force: true }).catch(() => {});
-    await runFfmpegCommand(buildArgs(true, true), probe.durationSec, onProgress, registerChild);
+    await runFfmpegCommand(buildArgs(true, true, false), probe.durationSec, onProgress, registerChild);
   }
 
   const stat = await fsp.stat(outputPath).catch(() => null);
@@ -1932,20 +1932,42 @@ function buildFormatSortArg(formatId: string): string {
 }
 
 function buildFormatSpec(probeInfo: RawYtDlpInfo | null, formatId: string): string {
+  const m4aAudio = "ba[acodec~='^(mp4a|aac|mp3)'][ext=m4a]";
+  const aacAudio = "ba[acodec~='^(mp4a|aac|mp3)']";
+
   if (formatId === "hd") {
     return [
       "b[height=720][vcodec!^=vp][vcodec!^=av01]",
       "b[width=720][vcodec!^=vp][vcodec!^=av01]",
+      `bv*[height=720][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      `bv*[width=720][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      `bv*[height=720][vcodec!^=vp][vcodec!^=av01]+${aacAudio}`,
+      `bv*[width=720][vcodec!^=vp][vcodec!^=av01]+${aacAudio}`,
       "bv*[height=720][vcodec!^=vp][vcodec!^=av01]+ba",
       "bv*[width=720][vcodec!^=vp][vcodec!^=av01]+ba",
       "b[height<=1080][height>=720][vcodec!^=vp][vcodec!^=av01]",
       "b[width<=1080][width>=720][vcodec!^=vp][vcodec!^=av01]",
+      `bv*[height<=1080][height>=720][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      `bv*[width<=1080][width>=720][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      `bv*[height<=1080][height>=720][vcodec!^=vp][vcodec!^=av01]+${aacAudio}`,
+      `bv*[width<=1080][width>=720][vcodec!^=vp][vcodec!^=av01]+${aacAudio}`,
       "bv*[height<=1080][height>=720][vcodec!^=vp][vcodec!^=av01]+ba",
       "bv*[width<=1080][width>=720][vcodec!^=vp][vcodec!^=av01]+ba",
+      "b[height<=1080][vcodec!^=vp][vcodec!^=av01]",
+      "b[width<=1080][vcodec!^=vp][vcodec!^=av01]",
+      `bv*[height<=1080][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      `bv*[width<=1080][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      `bv*[height<=1080][vcodec!^=vp][vcodec!^=av01]+${aacAudio}`,
+      `bv*[width<=1080][vcodec!^=vp][vcodec!^=av01]+${aacAudio}`,
+      "bv*[height<=1080][vcodec!^=vp][vcodec!^=av01]+ba",
+      "bv*[width<=1080][vcodec!^=vp][vcodec!^=av01]+ba",
+      `bv*[height<=1080]+${m4aAudio}`,
+      `bv*[width<=1080]+${m4aAudio}`,
       "bv*[height<=1080]+ba",
       "bv*[width<=1080]+ba",
       "b[height<=1080]",
       "b[width<=1080]",
+      `bv*+${m4aAudio}`,
       "bv*+ba",
       "b",
     ].join("/");
@@ -1955,10 +1977,24 @@ function buildFormatSpec(probeInfo: RawYtDlpInfo | null, formatId: string): stri
     return [
       "b[height<=480][height>=360][vcodec!^=vp][vcodec!^=av01]",
       "b[width<=480][width>=360][vcodec!^=vp][vcodec!^=av01]",
+      `bv*[height<=480][height>=360][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      `bv*[width<=480][width>=360][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      `bv*[height<=480][height>=360][vcodec!^=vp][vcodec!^=av01]+${aacAudio}`,
+      `bv*[width<=480][width>=360][vcodec!^=vp][vcodec!^=av01]+${aacAudio}`,
       "bv*[height<=480][height>=360][vcodec!^=vp][vcodec!^=av01]+ba",
       "bv*[width<=480][width>=360][vcodec!^=vp][vcodec!^=av01]+ba",
       "b[height<=540][vcodec!^=vp][vcodec!^=av01]",
       "b[width<=540][vcodec!^=vp][vcodec!^=av01]",
+      `bv*[height<=540][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      `bv*[width<=540][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      "bv*[height<=540][vcodec!^=vp][vcodec!^=av01]+ba",
+      "bv*[width<=540][vcodec!^=vp][vcodec!^=av01]+ba",
+      "b[height<=720][vcodec!^=vp][vcodec!^=av01]",
+      "b[width<=720][vcodec!^=vp][vcodec!^=av01]",
+      `bv*[height<=720][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      `bv*[width<=720][vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      "bv*[height<=720][vcodec!^=vp][vcodec!^=av01]+ba",
+      "bv*[width<=720][vcodec!^=vp][vcodec!^=av01]+ba",
       "bv*[height<=540]+ba",
       "bv*[width<=540]+ba",
       "bv*[height<=720]+ba",
@@ -1968,7 +2004,15 @@ function buildFormatSpec(probeInfo: RawYtDlpInfo | null, formatId: string): stri
   }
 
   if (formatId === "best") {
-    return "bv*[vcodec!^=vp][vcodec!^=av01]+ba/b[vcodec!^=vp][vcodec!^=av01]/bv*+ba/b";
+    return [
+      `bv*[vcodec!^=vp][vcodec!^=av01]+${m4aAudio}`,
+      `bv*[vcodec!^=vp][vcodec!^=av01]+${aacAudio}`,
+      "bv*[vcodec!^=vp][vcodec!^=av01]+ba",
+      "b[vcodec!^=vp][vcodec!^=av01]",
+      `bv*+${m4aAudio}`,
+      "bv*+ba",
+      "b",
+    ].join("/");
   }
 
   const targetFmt = (probeInfo?.formats || []).find((f) => String(f.format_id) === formatId);

@@ -1064,21 +1064,43 @@ def build_format_sort_list(format_id: str) -> list[str]:
 
 
 def build_format_spec(probe_info: dict | None, format_id: str) -> str:
+    m4a_audio = "ba[acodec~='^(mp4a|aac|mp3)'][ext=m4a]"
+    aac_audio = "ba[acodec~='^(mp4a|aac|mp3)']"
+
     if format_id == "hd":
         return "/".join(
             [
                 "b[height=720][vcodec!^=vp][vcodec!^=av01]",
                 "b[width=720][vcodec!^=vp][vcodec!^=av01]",
+                f"bv*[height=720][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                f"bv*[width=720][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                f"bv*[height=720][vcodec!^=vp][vcodec!^=av01]+{aac_audio}",
+                f"bv*[width=720][vcodec!^=vp][vcodec!^=av01]+{aac_audio}",
                 "bv*[height=720][vcodec!^=vp][vcodec!^=av01]+ba",
                 "bv*[width=720][vcodec!^=vp][vcodec!^=av01]+ba",
                 "b[height<=1080][height>=720][vcodec!^=vp][vcodec!^=av01]",
                 "b[width<=1080][width>=720][vcodec!^=vp][vcodec!^=av01]",
+                f"bv*[height<=1080][height>=720][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                f"bv*[width<=1080][width>=720][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                f"bv*[height<=1080][height>=720][vcodec!^=vp][vcodec!^=av01]+{aac_audio}",
+                f"bv*[width<=1080][width>=720][vcodec!^=vp][vcodec!^=av01]+{aac_audio}",
                 "bv*[height<=1080][height>=720][vcodec!^=vp][vcodec!^=av01]+ba",
                 "bv*[width<=1080][width>=720][vcodec!^=vp][vcodec!^=av01]+ba",
+                "b[height<=1080][vcodec!^=vp][vcodec!^=av01]",
+                "b[width<=1080][vcodec!^=vp][vcodec!^=av01]",
+                f"bv*[height<=1080][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                f"bv*[width<=1080][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                f"bv*[height<=1080][vcodec!^=vp][vcodec!^=av01]+{aac_audio}",
+                f"bv*[width<=1080][vcodec!^=vp][vcodec!^=av01]+{aac_audio}",
+                "bv*[height<=1080][vcodec!^=vp][vcodec!^=av01]+ba",
+                "bv*[width<=1080][vcodec!^=vp][vcodec!^=av01]+ba",
+                f"bv*[height<=1080]+{m4a_audio}",
+                f"bv*[width<=1080]+{m4a_audio}",
                 "bv*[height<=1080]+ba",
                 "bv*[width<=1080]+ba",
                 "b[height<=1080]",
                 "b[width<=1080]",
+                f"bv*+{m4a_audio}",
                 "bv*+ba",
                 "b",
             ]
@@ -1089,10 +1111,24 @@ def build_format_spec(probe_info: dict | None, format_id: str) -> str:
             [
                 "b[height<=480][height>=360][vcodec!^=vp][vcodec!^=av01]",
                 "b[width<=480][width>=360][vcodec!^=vp][vcodec!^=av01]",
+                f"bv*[height<=480][height>=360][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                f"bv*[width<=480][width>=360][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                f"bv*[height<=480][height>=360][vcodec!^=vp][vcodec!^=av01]+{aac_audio}",
+                f"bv*[width<=480][width>=360][vcodec!^=vp][vcodec!^=av01]+{aac_audio}",
                 "bv*[height<=480][height>=360][vcodec!^=vp][vcodec!^=av01]+ba",
                 "bv*[width<=480][width>=360][vcodec!^=vp][vcodec!^=av01]+ba",
                 "b[height<=540][vcodec!^=vp][vcodec!^=av01]",
                 "b[width<=540][vcodec!^=vp][vcodec!^=av01]",
+                f"bv*[height<=540][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                f"bv*[width<=540][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                "bv*[height<=540][vcodec!^=vp][vcodec!^=av01]+ba",
+                "bv*[width<=540][vcodec!^=vp][vcodec!^=av01]+ba",
+                "b[height<=720][vcodec!^=vp][vcodec!^=av01]",
+                "b[width<=720][vcodec!^=vp][vcodec!^=av01]",
+                f"bv*[height<=720][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                f"bv*[width<=720][vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                "bv*[height<=720][vcodec!^=vp][vcodec!^=av01]+ba",
+                "bv*[width<=720][vcodec!^=vp][vcodec!^=av01]+ba",
                 "bv*[height<=540]+ba",
                 "bv*[width<=540]+ba",
                 "bv*[height<=720]+ba",
@@ -1102,7 +1138,17 @@ def build_format_spec(probe_info: dict | None, format_id: str) -> str:
         )
 
     if format_id == "best":
-        return "bv*[vcodec!^=vp][vcodec!^=av01]+ba/b[vcodec!^=vp][vcodec!^=av01]/bv*+ba/b"
+        return "/".join(
+            [
+                f"bv*[vcodec!^=vp][vcodec!^=av01]+{m4a_audio}",
+                f"bv*[vcodec!^=vp][vcodec!^=av01]+{aac_audio}",
+                "bv*[vcodec!^=vp][vcodec!^=av01]+ba",
+                "b[vcodec!^=vp][vcodec!^=av01]",
+                f"bv*+{m4a_audio}",
+                "bv*+ba",
+                "b",
+            ]
+        )
 
     for fmt in (probe_info or {}).get("formats") or []:
         if str(fmt.get("format_id")) == format_id:
@@ -1231,20 +1277,24 @@ def ensure_mobile_compatible_mp4(
         input_size = 0
 
     input_ext = os.path.splitext(input_path)[1].lower()
+    is_mp4_container = input_ext in (".mp4", ".m4v")
     if (
-        input_ext in (".mp4", ".m4v")
+        is_mp4_container
         and (is_h264_copyable or (is_hevc_copyable and probe["vtag"] == "hvc1"))
         and audio_ok
         and (input_size > 40 * 1024 * 1024 or _has_mp4_faststart(input_path))
     ):
         return input_path
 
-    if not video_ok and (input_size > 25 * 1024 * 1024 or probe["duration"] > 60):
+    too_large_to_transcode = (
+        not video_ok and (input_size > 60 * 1024 * 1024 or probe["duration"] > 120)
+    )
+    if too_large_to_transcode and is_mp4_container and audio_ok:
         return input_path
 
     output_path = os.path.join(tmpdir, "mobile_ready.mp4")
 
-    def build_args(force_video: bool, force_audio: bool) -> list[str]:
+    def build_args(force_video: bool, force_audio: bool, copy_incompatible_video: bool = False) -> list[str]:
         args = [
             "ffmpeg",
             "-y",
@@ -1257,7 +1307,7 @@ def ensure_mobile_compatible_mp4(
             "-sn",
             "-dn",
         ]
-        if not force_video and video_ok:
+        if not force_video and (video_ok or copy_incompatible_video):
             args.extend(["-c:v", "copy"])
             if is_hevc_copyable:
                 args.extend(["-tag:v", "hvc1"])
@@ -1314,11 +1364,11 @@ def ensure_mobile_compatible_mp4(
             if register_proc:
                 register_proc(None)
 
-    rc = run_ffmpeg(build_args(False, False))
+    rc = run_ffmpeg(build_args(False, False, too_large_to_transcode))
     if rc != 0:
         if os.path.exists(output_path):
             os.remove(output_path)
-        rc = run_ffmpeg(build_args(True, True))
+        rc = run_ffmpeg(build_args(True, True, False))
 
     if rc == 0 and os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
         if input_path != output_path and os.path.exists(input_path):
