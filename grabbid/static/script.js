@@ -78,7 +78,7 @@
   const DIRECT_NATIVE_THRESHOLD = 20 * 1024 * 1024;
 
   let currentVideoUrl = "";
-  let currentVideoTitle = "vidiporter_video";
+  let currentVideoTitle = "downlofy_video";
   let lastResultData = null;
   let copyResetTimer = null;
   let qrCopyResetTimer = null;
@@ -226,11 +226,11 @@
         return plainMatch[1].trim();
       }
     }
-    const safeBase = (fallbackTitle || "vidiporter_video")
+    const safeBase = (fallbackTitle || "downlofy_video")
       .replace(/[\\/:*?"<>|\r\n\t]+/g, " ")
       .replace(/\s+/g, " ")
       .trim()
-      .slice(0, 100) || "vidiporter_video";
+      .slice(0, 100) || "downlofy_video";
     return `${safeBase}.${fallbackExt || "mp4"}`;
   }
 
@@ -398,7 +398,7 @@
   function updateShareLinks() {
     if (!currentVideoUrl) return;
     const shareUrl = buildSharePageUrl(currentVideoUrl);
-    const title = currentVideoTitle || "Vidiporter Video";
+    const title = currentVideoTitle || "Downlofy Video";
     const shareMessage = `${t("results.share_text")} ${title}`;
 
     if (nativeShareBtn) {
@@ -609,7 +609,7 @@
           const pngUrl = canvas.toDataURL("image/png");
           const a = document.createElement("a");
           a.href = pngUrl;
-          a.download = "vidiporter-mobile-qr.png";
+          a.download = "downlofy-mobile-qr.png";
           a.style.display = "none";
           document.body.appendChild(a);
           a.click();
@@ -622,7 +622,7 @@
       }
       const a = document.createElement("a");
       a.href = svgUrl;
-      a.download = "vidiporter-mobile-qr.svg";
+      a.download = "downlofy-mobile-qr.svg";
       a.style.display = "none";
       document.body.appendChild(a);
       a.click();
@@ -641,7 +641,7 @@
     hideProgressPanel();
     urlInput.value = "";
     currentVideoUrl = "";
-    currentVideoTitle = "vidiporter_video";
+    currentVideoTitle = "downlofy_video";
     lastResultData = null;
     hideError();
     setLoading(false);
@@ -780,7 +780,7 @@
   function renderResults(data, submittedUrl) {
     lastResultData = data;
     currentVideoUrl = submittedUrl;
-    currentVideoTitle = data.title || "vidiporter_video";
+    currentVideoTitle = data.title || "downlofy_video";
 
     videoTitle.textContent = data.title || "Untitled Video";
     platformName.textContent = detectPlatformFromUrl(submittedUrl, data.platform);
@@ -1523,7 +1523,7 @@
       nativeShareBtn.addEventListener("click", async () => {
         if (!currentVideoUrl) return;
         const shareUrl = buildSharePageUrl(currentVideoUrl);
-        const title = currentVideoTitle || "Vidiporter Video";
+        const title = currentVideoTitle || "Downlofy Video";
         const text = `${t("results.share_text")} ${title}`;
 
         if (typeof navigator.share === "function") {

@@ -783,7 +783,7 @@ function formatYtDlpError(rawMessage: string, url: string): string {
     ((host.includes("youtube") || host.includes("youtu.be") || lower.includes("[youtube]")) &&
       lower.includes("sign in to confirm"))
   ) {
-    return "YouTube is blocking this server IP with an anti-bot check. Add cookies.txt (or YTDLP_COOKIES_B64 / YTDLP_PROXY) for cloud hosting, or run Vidiporter locally.";
+    return "YouTube is blocking this server IP with an anti-bot check. Add cookies.txt (or YTDLP_COOKIES_B64 / YTDLP_PROXY) for cloud hosting, or run Downlofy locally.";
   }
 
   if (
@@ -932,7 +932,7 @@ async function headContentLength(targetUrl: string): Promise<number | null> {
     const resp = await fetch(targetUrl, {
       method: "HEAD",
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; Vidiporter/1.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; Downlofy/1.0)",
       },
       redirect: "follow",
       signal: AbortSignal.timeout(2000),
@@ -1735,7 +1735,7 @@ function sanitizeFilename(title: string, ext: string): string {
     .replace(/^[ .]+|[ .]+$/g, "")
     .slice(0, 100)
     .replace(/[ .]+$/g, "");
-  const base = cleanTitle || "vidiporter_video";
+  const base = cleanTitle || "downlofy_video";
   const safeExt = (ext || "mp4").replace(/[^A-Za-z0-9]/g, "").toLowerCase() || "mp4";
   return `${base}.${safeExt}`;
 }
@@ -2230,7 +2230,7 @@ async function openUpstreamMediaStream(
   contentLength: number | null;
 }> {
   const headers: Record<string, string> = {
-    "User-Agent": "Mozilla/5.0 (compatible; Vidiporter/1.0)",
+    "User-Agent": "Mozilla/5.0 (compatible; Downlofy/1.0)",
     ...(extraHeaders || {}),
   };
   if (mediaUrl.includes("threads") || (!extraHeaders?.Referer && !extraHeaders?.referer)) {
@@ -2284,7 +2284,7 @@ async function downloadDirectStreamWithProgress(
   timeoutMs = 60_000
 ): Promise<void> {
   const headers: Record<string, string> = {
-    "User-Agent": "Mozilla/5.0 (compatible; Vidiporter/1.0)",
+    "User-Agent": "Mozilla/5.0 (compatible; Downlofy/1.0)",
     ...(extraHeaders || {}),
   };
   if (mediaUrl.includes("threads") || (!extraHeaders?.Referer && !extraHeaders?.referer)) {
@@ -2413,13 +2413,13 @@ function findDownloadedMediaFile(entries: string[]): string | undefined {
 async function runDownloadJob(job: DownloadJob, url: string, formatId: string): Promise<void> {
   try {
     let rawPath = "";
-    let resolvedTitle = "vidiporter_video";
+    let resolvedTitle = "downlofy_video";
 
     if (isThreadsUrl(url)) {
       const threadsInfo = await fetchThreadsInfoCached(url);
       if (job.aborted) return;
 
-      resolvedTitle = threadsInfo.title || "vidiporter_video";
+      resolvedTitle = threadsInfo.title || "downlofy_video";
       const chosen = pickThreadsFormat(threadsInfo.formats, formatId);
 
       if (!chosen || !chosen.directUrl) {
@@ -2698,7 +2698,7 @@ function getSiteOrigin(req: Request): string {
 async function sendSeoPage(req: Request, res: Response, templateName: string): Promise<void> {
   const html = await fsp.readFile(path.join(TEMPLATES_DIR, templateName), "utf-8");
   const origin = getSiteOrigin(req);
-  res.type("html").send(html.replaceAll("https://vidiporter.app", origin));
+  res.type("html").send(html.replaceAll("https://downlofy.com", origin));
 }
 
 app.get("/", (req: Request, res: Response) => {
@@ -2730,14 +2730,14 @@ app.get("/sitemap.xml", async (req: Request, res: Response) => {
   const xml = await fsp.readFile(path.join(STATIC_DIR, "sitemap.xml"), "utf-8");
   const origin = escapeXml(getSiteOrigin(req));
   res.setHeader("Cache-Control", "public, max-age=3600");
-  res.type("application/xml; charset=utf-8").send(xml.replaceAll("https://vidiporter.app", origin));
+  res.type("application/xml; charset=utf-8").send(xml.replaceAll("https://downlofy.com", origin));
 });
 
 app.get("/robots.txt", async (req: Request, res: Response) => {
   const txt = await fsp.readFile(path.join(STATIC_DIR, "robots.txt"), "utf-8");
   const origin = getSiteOrigin(req);
   res.setHeader("Cache-Control", "public, max-age=3600");
-  res.type("text/plain; charset=utf-8").send(txt.replaceAll("https://vidiporter.app", origin));
+  res.type("text/plain; charset=utf-8").send(txt.replaceAll("https://downlofy.com", origin));
 });
 
 app.get("/terms", (req: Request, res: Response) => {
@@ -2934,7 +2934,7 @@ async function generateTrendingTopics(lang: string, category: string, forceFresh
         contents: prompt,
         config: {
           systemInstruction:
-            "You are a digital media trend curator for a public social video downloader called Vidiporter. Return exactly 6 distinct, engaging, family-friendly trending public video topics/content types in valid JSON matching the schema.",
+            "You are a digital media trend curator for a public social video downloader called Downlofy. Return exactly 6 distinct, engaging, family-friendly trending public video topics/content types in valid JSON matching the schema.",
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: "application/json",
           responseSchema: {
@@ -3231,7 +3231,7 @@ app.post("/api/download/start", async (req: Request, res: Response) => {
         directCandidate = {
           directUrl: chosen.directUrl,
           headers: { Referer: "https://www.threads.com/" },
-          title: threadsInfo.title || "vidiporter_video",
+          title: threadsInfo.title || "downlofy_video",
         };
       }
     } else {
@@ -3242,7 +3242,7 @@ app.post("/api/download/start", async (req: Request, res: Response) => {
         directCandidate = {
           directUrl: picked.directUrl,
           headers: picked.headers,
-          title: probeInfo?.title || "vidiporter_video",
+          title: probeInfo?.title || "downlofy_video",
         };
       }
     }
@@ -3298,7 +3298,7 @@ app.post("/api/download/start", async (req: Request, res: Response) => {
     id: jobId,
     tmpdir,
     filePath: null,
-    filename: "vidiporter_video.mp4",
+    filename: "downlofy_video.mp4",
     filesize: null,
     stage: "preparing",
     percent: null,
@@ -3396,7 +3396,7 @@ function getContentTypeForFilename(filename: string): string {
 }
 
 function buildContentDisposition(filename: string): string {
-  const asciiFallback = filename.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_") || "vidiporter_video.mp4";
+  const asciiFallback = filename.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_") || "downlofy_video.mp4";
   const encoded = encodeURIComponent(filename).replace(
     /['()*]/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
@@ -3621,11 +3621,11 @@ app.post("/api/download", async (req: Request, res: Response) => {
 
   try {
     let rawPath = "";
-    let resolvedTitle = "vidiporter_video";
+    let resolvedTitle = "downlofy_video";
 
     if (isThreadsUrl(url)) {
       const threadsInfo = await fetchThreadsInfoCached(url);
-      resolvedTitle = threadsInfo.title || "vidiporter_video";
+      resolvedTitle = threadsInfo.title || "downlofy_video";
       const chosen = pickThreadsFormat(threadsInfo.formats, formatId);
       if (!chosen || !chosen.directUrl) {
         cleanup();
@@ -3770,6 +3770,6 @@ app.post("/api/download", async (req: Request, res: Response) => {
 });
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Vidiporter server running on http://0.0.0.0:${PORT}`);
+  console.log(`Downlofy server running on http://0.0.0.0:${PORT}`);
   void warmYtDlpRuntime();
 });

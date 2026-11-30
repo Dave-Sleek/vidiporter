@@ -360,7 +360,7 @@ def format_ytdlp_error(exc: Exception, url: str = "") -> str:
         ("youtube" in host or "youtu.be" in host or "[youtube]" in lower)
         and "sign in to confirm" in lower
     ):
-        return "YouTube is blocking this server IP with an anti-bot check. Add cookies.txt (or YTDLP_COOKIES_B64 / YTDLP_PROXY) for cloud hosting, or run Vidiporter locally."
+        return "YouTube is blocking this server IP with an anti-bot check. Add cookies.txt (or YTDLP_COOKIES_B64 / YTDLP_PROXY) for cloud hosting, or run Downlofy locally."
 
     if "login required" in lower or "sign in to confirm" in lower or "cookies" in lower or "authentication" in lower:
         if "instagram" in host or "instagram" in lower:
@@ -415,7 +415,7 @@ def sanitize_filename(title: str, ext: str) -> str:
     clean_title = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", title or "")
     clean_title = re.sub(r"\s+", " ", clean_title).strip(" .")
     if not clean_title:
-        clean_title = "vidiporter_video"
+        clean_title = "downlofy_video"
     clean_title = clean_title[:100].rstrip(" .")
     safe_ext = re.sub(r"[^A-Za-z0-9]", "", ext or "mp4").lower() or "mp4"
     return f"{clean_title}.{safe_ext}"
@@ -463,7 +463,7 @@ def _head_content_length(target_url: str) -> int | None:
         req = urllib.request.Request(
             target_url,
             method="HEAD",
-            headers={"User-Agent": "Mozilla/5.0 (compatible; Vidiporter/1.0)"},
+            headers={"User-Agent": "Mozilla/5.0 (compatible; Downlofy/1.0)"},
         )
         with opener.open(req, timeout=2.0) as resp:
             raw_len = resp.headers.get("Content-Length")
@@ -722,7 +722,7 @@ def _download_direct_stream(
 ) -> None:
     opener = _build_url_opener()
     headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; Vidiporter/1.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; Downlofy/1.0)",
         **(extra_headers or {}),
     }
     if "threads" in media_url or ("Referer" not in headers and "referer" not in headers):
@@ -1395,7 +1395,7 @@ def get_site_origin() -> str:
 
 def render_seo_page(template_name: str) -> str:
     html = render_template(template_name)
-    return html.replace("https://vidiporter.app", get_site_origin())
+    return html.replace("https://downlofy.com", get_site_origin())
 
 
 @app.get("/")
@@ -1429,7 +1429,7 @@ def sitemap_xml():
     with open(sitemap_path, "r", encoding="utf-8") as fh:
         xml = fh.read()
     origin = html_lib.escape(get_site_origin(), quote=True)
-    resp = Response(xml.replace("https://vidiporter.app", origin), mimetype="application/xml")
+    resp = Response(xml.replace("https://downlofy.com", origin), mimetype="application/xml")
     resp.headers["Cache-Control"] = "public, max-age=3600"
     return resp
 
@@ -1439,7 +1439,7 @@ def robots_txt():
     robots_path = os.path.join(BASE_DIR, "static", "robots.txt")
     with open(robots_path, "r", encoding="utf-8") as fh:
         txt = fh.read()
-    resp = Response(txt.replace("https://vidiporter.app", get_site_origin()), mimetype="text/plain")
+    resp = Response(txt.replace("https://downlofy.com", get_site_origin()), mimetype="text/plain")
     resp.headers["Cache-Control"] = "public, max-age=3600"
     return resp
 
@@ -1724,7 +1724,7 @@ def _open_upstream_media_stream(
 ):
     opener = _build_url_opener()
     headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; Vidiporter/1.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; Downlofy/1.0)",
         **(extra_headers or {}),
     }
     if "threads" in media_url or ("Referer" not in headers and "referer" not in headers):
@@ -1745,13 +1745,13 @@ def _run_download_job(job: dict, url: str, format_id: str) -> None:
     tmpdir = job["tmpdir"]
     try:
         downloaded_path = None
-        resolved_title = "vidiporter_video"
+        resolved_title = "downlofy_video"
 
         if is_threads_url(url):
             threads_info = _fetch_threads_info_cached(url)
             if job["aborted"]:
                 return
-            resolved_title = threads_info.get("title") or "vidiporter_video"
+            resolved_title = threads_info.get("title") or "downlofy_video"
             formats = threads_info["formats"]
             chosen = pick_threads_format(formats, format_id) or formats[0]
             job["stage"] = "downloading"
@@ -2006,7 +2006,7 @@ def api_download_start():
                 direct_candidate = (
                     chosen["direct_url"],
                     {"Referer": "https://www.threads.com/"},
-                    threads_info.get("title") or "vidiporter_video",
+                    threads_info.get("title") or "downlofy_video",
                 )
         else:
             cached_raw_info = _get_cached_ytdlp_raw_info(url)
@@ -2016,7 +2016,7 @@ def api_download_start():
                 direct_candidate = (
                     picked[0],
                     picked[1],
-                    (probe_info or {}).get("title") or "vidiporter_video",
+                    (probe_info or {}).get("title") or "downlofy_video",
                 )
 
         if direct_candidate:
@@ -2070,7 +2070,7 @@ def api_download_start():
         "id": job_id,
         "tmpdir": tmpdir,
         "file_path": None,
-        "filename": "vidiporter_video.mp4",
+        "filename": "downlofy_video.mp4",
         "filesize": None,
         "stage": "preparing",
         "percent": None,
@@ -2152,7 +2152,7 @@ def api_download_file(job_id: str):
     ds = job.get("direct_stream")
     if ds:
         job["updated_at"] = time.time()
-        ascii_name = re.sub(r"[^\x20-\x7E]", "_", job["filename"]).replace('"', "_").replace("\\", "_") or "vidiporter_video.mp4"
+        ascii_name = re.sub(r"[^\x20-\x7E]", "_", job["filename"]).replace('"', "_").replace("\\", "_") or "downlofy_video.mp4"
         encoded_name = quote(job["filename"], safe="")
         disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_name}"
 
@@ -2261,11 +2261,11 @@ def api_download():
 
     try:
         downloaded_path = None
-        resolved_title = "vidiporter_video"
+        resolved_title = "downlofy_video"
 
         if is_threads_url(url):
             threads_info = _fetch_threads_info_cached(url)
-            resolved_title = threads_info.get("title") or "vidiporter_video"
+            resolved_title = threads_info.get("title") or "downlofy_video"
             formats = threads_info["formats"]
             chosen = pick_threads_format(formats, format_id) or formats[0]
             downloaded_path = os.path.join(tmpdir, "video.mp4")
@@ -2524,7 +2524,7 @@ def _fetch_gemini_trending(lang: str, category: str, force_fresh: bool) -> dict:
         "systemInstruction": {
             "parts": [
                 {
-                    "text": "You are a digital media trend curator for a public social video downloader called Vidiporter. Return exactly 6 distinct, engaging, family-friendly trending public video topics/content types in valid JSON matching the schema."
+                    "text": "You are a digital media trend curator for a public social video downloader called Downlofy. Return exactly 6 distinct, engaging, family-friendly trending public video topics/content types in valid JSON matching the schema."
                 }
             ]
         },
