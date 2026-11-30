@@ -9,6 +9,8 @@ import fsp from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -27,6 +29,9 @@ const FORMAT_ID_PATTERN = /^[A-Za-z0-9_+.-]{1,64}$/;
 const YTDLP_LOCAL_BIN = path.join(os.tmpdir(), "yt-dlp_linux");
 const YTDLP_RELEASE_URL =
   "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
+const YTDLP_ZIP_BIN = path.join(os.tmpdir(), "yt-dlp_zip");
+const YTDLP_ZIP_URL =
+  "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp";
 
 interface RawYtDlpFormat {
   format_id?: string;
@@ -88,6 +93,15 @@ type DownloadStage =
   | "ready"
   | "error";
 
+interface DirectStreamState {
+  directUrl: string;
+  headers?: Record<string, string>;
+  resp: globalThis.Response | null;
+  controller: AbortController | null;
+  contentType: string;
+  consumed: boolean;
+}
+
 interface DownloadJob {
   id: string;
   tmpdir: string;
@@ -106,6 +120,7 @@ interface DownloadJob {
   updatedAt: number;
   activeChild: ChildProcess | null;
   listeners: Set<() => void>;
+  directStream?: DirectStreamState | null;
 }
 
 const JOB_TTL_MS = 10 * 60_000;
@@ -113,6 +128,51 @@ const READY_GRACE_MS = 5 * 60_000;
 const downloadJobs = new Map<string, DownloadJob>();
 
 let ytdlpReadyPromise: Promise<string> | null = null;
+let ytdlpZipReadyPromise: Promise<string> | null = null;
+let python3AvailablePromise: Promise<boolean> | null = null;
+
+function hasPython3(): Promise<boolean> {
+  if (python3AvailablePromise) return python3AvailablePromise;
+  python3AvailablePromise = new Promise((resolve) => {
+    execFile("python3", ["--version"], { timeout: 3000 }, (err) => {
+      resolve(!err);
+    });
+  });
+  return python3AvailablePromise;
+}
+
+async function ensureYtDlpZip(): Promise<string> {
+  if (ytdlpZipReadyPromise) return ytdlpZipReadyPromise;
+
+  ytdlpZipReadyPromise = (async () => {
+    try {
+      const stat = await fsp.stat(YTDLP_ZIP_BIN);
+      if (stat.isFile() && stat.size > 500_000) {
+        return YTDLP_ZIP_BIN;
+      }
+    } catch {
+      // Download below
+    }
+
+    const resp = await fetch(YTDLP_ZIP_URL, { redirect: "follow" });
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch yt-dlp zipapp (${resp.status})`);
+    }
+    const buffer = Buffer.from(await resp.arrayBuffer());
+    const tmpZip = `${YTDLP_ZIP_BIN}.${process.pid}.part`;
+    await fsp.writeFile(tmpZip, buffer, { mode: 0o755 });
+    await fsp.chmod(tmpZip, 0o755);
+    await fsp.rename(tmpZip, YTDLP_ZIP_BIN);
+    return YTDLP_ZIP_BIN;
+  })();
+
+  try {
+    return await ytdlpZipReadyPromise;
+  } catch (err) {
+    ytdlpZipReadyPromise = null;
+    throw err;
+  }
+}
 
 async function ensureYtDlpBinary(): Promise<string> {
   if (ytdlpReadyPromise) return ytdlpReadyPromise;
@@ -155,6 +215,231 @@ async function ensureYtDlpBinary(): Promise<string> {
   }
 }
 
+async function ensureYtDlpRunner(): Promise<{ cmd: string; prefixArgs: string[] }> {
+  const pyAvailable = await hasPython3();
+  if (pyAvailable) {
+    try {
+      const zipPath = await ensureYtDlpZip();
+      return { cmd: "python3", prefixArgs: [zipPath] };
+    } catch {
+      // Fall back to standalone binary
+    }
+  }
+  const bin = await ensureYtDlpBinary();
+  return { cmd: bin, prefixArgs: [] };
+}
+
+const YTDLP_WORKER_PY = `
+import json, sys, threading
+from concurrent.futures import ThreadPoolExecutor
+
+_rpc_out = sys.stdout
+sys.stdout = sys.stderr
+
+sys.path.insert(0, sys.argv[1])
+import yt_dlp
+
+write_lock = threading.Lock()
+pool = ThreadPoolExecutor(max_workers=4)
+
+def send(obj):
+    line = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    with write_lock:
+        _rpc_out.write(line + "\\n")
+        _rpc_out.flush()
+
+def handle(req):
+    req_id = req.get("id")
+    url = req.get("url")
+    opts = req.get("opts") or {}
+    if req.get("allow_unsafe_ext"):
+        opts["compat_opts"] = {"allow-unsafe-ext"}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            raw = ydl.extract_info(url, download=False)
+            if not raw:
+                raise RuntimeError("Could not extract video metadata.")
+            info = ydl.sanitize_info(raw)
+        send({"id": req_id, "ok": True, "info": info})
+    except Exception as exc:
+        send({"id": req_id, "ok": False, "error": str(exc)})
+
+send({"ready": True})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        pool.submit(handle, req)
+    except Exception:
+        continue
+`;
+
+let workerProc: ChildProcess | null = null;
+let workerReadyPromise: Promise<boolean> | null = null;
+let workerLineBuf = "";
+let workerReqSeq = 0;
+const workerPending = new Map<
+  number,
+  { resolve: (info: RawYtDlpInfo) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+>();
+
+function rejectAllWorkerPending(reason: string) {
+  for (const [id, entry] of workerPending.entries()) {
+    clearTimeout(entry.timer);
+    workerPending.delete(id);
+    entry.reject(new Error(reason));
+  }
+}
+
+async function ensureYtDlpWorker(): Promise<boolean> {
+  if (workerProc && !workerProc.killed && workerReadyPromise) {
+    return workerReadyPromise;
+  }
+
+  workerReadyPromise = (async () => {
+    const pyOk = await hasPython3();
+    if (!pyOk) return false;
+    const zipPath = await ensureYtDlpZip().catch(() => null);
+    if (!zipPath) return false;
+
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const proc = spawn("python3", ["-u", "-c", YTDLP_WORKER_PY, zipPath], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      workerProc = proc;
+      workerLineBuf = "";
+
+      const finishInit = (ok: boolean) => {
+        if (!settled) {
+          settled = true;
+          resolve(ok);
+        }
+      };
+
+      const startupTimer = setTimeout(() => {
+        finishInit(false);
+      }, 10_000);
+      startupTimer.unref();
+
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        workerLineBuf += chunk.toString("utf-8");
+        const lines = workerLineBuf.split("\n");
+        workerLineBuf = lines.pop() ?? "";
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          try {
+            const msg = JSON.parse(line) as {
+              ready?: boolean;
+              id?: number;
+              ok?: boolean;
+              info?: RawYtDlpInfo;
+              error?: string;
+            };
+            if (msg.ready) {
+              clearTimeout(startupTimer);
+              finishInit(true);
+              continue;
+            }
+            if (typeof msg.id === "number") {
+              const pending = workerPending.get(msg.id);
+              if (pending) {
+                clearTimeout(pending.timer);
+                workerPending.delete(msg.id);
+                if (msg.ok && msg.info) {
+                  pending.resolve(msg.info);
+                } else {
+                  pending.reject(new Error(msg.error || "Failed to extract video metadata."));
+                }
+              }
+            }
+          } catch {
+            // Ignore malformed worker output
+          }
+        }
+      });
+
+      proc.on("error", () => {
+        clearTimeout(startupTimer);
+        if (workerProc === proc) {
+          workerProc = null;
+          workerReadyPromise = null;
+        }
+        rejectAllWorkerPending("Extractor worker error.");
+        finishInit(false);
+      });
+
+      proc.on("close", () => {
+        clearTimeout(startupTimer);
+        if (workerProc === proc) {
+          workerProc = null;
+          workerReadyPromise = null;
+        }
+        rejectAllWorkerPending("Extractor worker exited.");
+        finishInit(false);
+      });
+    });
+  })();
+
+  return workerReadyPromise;
+}
+
+async function warmYtDlpRuntime(): Promise<void> {
+  const startedWorker = await ensureYtDlpWorker().catch(() => false);
+  if (!startedWorker) {
+    await ensureYtDlpBinary().catch(() => {});
+  }
+}
+
+async function extractViaYtDlpWorker(url: string): Promise<RawYtDlpInfo> {
+  const ready = await ensureYtDlpWorker();
+  if (!ready || !workerProc || !workerProc.stdin || workerProc.killed) {
+    throw new Error("WORKER_UNAVAILABLE");
+  }
+
+  const opts: Record<string, unknown> = {
+    quiet: true,
+    no_warnings: true,
+    noplaylist: true,
+    nocheckcertificate: true,
+    geo_bypass: true,
+    socket_timeout: 12,
+    retries: 3,
+    js_runtimes: { node: { path: process.execPath } },
+  };
+  const cookieFile = resolveCookieFile();
+  if (cookieFile) opts.cookiefile = cookieFile;
+  const proxyUrl = resolveProxyUrl();
+  if (proxyUrl) opts.proxy = proxyUrl;
+
+  const id = ++workerReqSeq;
+  return new Promise<RawYtDlpInfo>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      workerPending.delete(id);
+      reject(new Error("Connection timed out while contacting the platform."));
+    }, 45_000);
+    workerPending.set(id, { resolve, reject, timer });
+
+    const payload = JSON.stringify({
+      id,
+      url,
+      opts,
+      allow_unsafe_ext: isSnapchatUrl(url),
+    });
+    workerProc!.stdin!.write(payload + "\n", (err) => {
+      if (err) {
+        clearTimeout(timer);
+        workerPending.delete(id);
+        reject(err);
+      }
+    });
+  });
+}
+
 const INFO_CACHE_TTL_MS = 8 * 60_000;
 const INFO_CACHE_MAX_ENTRIES = 120;
 const ytDlpInfoCache = new Map<string, { rawInfo: RawYtDlpInfo; expiresAt: number }>();
@@ -193,8 +478,26 @@ async function fetchYtDlpInfoCached(url: string, forceRefresh = false): Promise<
   }
 
   const promise = (async () => {
-    const bin = await ensureYtDlpBinary();
-    const rawInfo = await runYtDlpJson(bin, [...getBaseYtDlpArgs(url), "--dump-single-json", url]);
+    let rawInfo: RawYtDlpInfo;
+    try {
+      rawInfo = await extractViaYtDlpWorker(url);
+    } catch (workerErr) {
+      const msg = workerErr instanceof Error ? workerErr.message : "";
+      if (
+        msg !== "WORKER_UNAVAILABLE" &&
+        !msg.includes("Extractor worker") &&
+        !msg.includes("write")
+      ) {
+        throw workerErr;
+      }
+      const runner = await ensureYtDlpRunner();
+      rawInfo = await runYtDlpJson(runner.cmd, [
+        ...runner.prefixArgs,
+        ...getBaseYtDlpArgs(url),
+        "--dump-single-json",
+        url,
+      ]);
+    }
     setBoundedCache(ytDlpInfoCache, url, { rawInfo });
     return rawInfo;
   })();
@@ -1102,21 +1405,13 @@ async function ensureMobileCompatibleMp4(
       : probe.videoHeight || probe.videoWidth || 0;
   const isPortrait = probe.videoWidth > 0 && probe.videoHeight > probe.videoWidth;
 
-  let targetScaleDim = 0;
-  if (qualityMode === "sd" && shortSide > 540) {
-    targetScaleDim = 480;
-  } else if (qualityMode === "hd" && shortSide > 1080) {
-    targetScaleDim = 720;
-  }
-
-  const needsScale = targetScaleDim > 0;
+  const needsScale = false;
+  const targetScaleDim = 0;
   const isH264Copyable =
-    !needsScale &&
     probe.videoCodec === "h264" &&
     (!probe.videoPixFmt || probe.videoPixFmt === "yuv420p" || probe.videoPixFmt === "yuvj420p");
   // iOS 11+ and Android 5+ hardware-decode HEVC natively when tagged hvc1 (avoid slow 30-120s CPU transcode)
   const isHevcCopyable =
-    !needsScale &&
     (probe.videoCodec === "hevc" || probe.videoCodec === "h265") &&
     (!probe.videoPixFmt ||
       probe.videoPixFmt === "yuv420p" ||
@@ -1126,27 +1421,24 @@ async function ensureMobileCompatibleMp4(
   const videoCompatible = isH264Copyable || isHevcCopyable;
   const needsHvc1Tag = isHevcCopyable;
   const audioCompatible =
-    !needsScale &&
-    (!probe.audioCodec || probe.audioCodec === "aac" || probe.audioCodec === "mp3");
+    !probe.audioCodec || probe.audioCodec === "aac" || probe.audioCodec === "mp3";
 
+  const inputStat = await fsp.stat(inputPath).catch(() => null);
   const inputExt = path.extname(inputPath).toLowerCase();
   const isMp4Container = inputExt === ".mp4" || inputExt === ".m4v";
-  const isAlreadyFaststartReady =
+  const isAlreadyReady =
     isMp4Container &&
-    !needsScale &&
     (isH264Copyable || (isHevcCopyable && probe.videoTag === "hvc1")) &&
     audioCompatible &&
-    (await hasMp4Faststart(inputPath));
-  if (isAlreadyFaststartReady) {
+    ((inputStat && inputStat.size > 40 * 1024 * 1024) || (await hasMp4Faststart(inputPath)));
+  if (isAlreadyReady) {
     return inputPath;
   }
 
-  const inputStat = await fsp.stat(inputPath).catch(() => null);
-
-  // If video needs slow software transcoding (e.g. VP9/AV1 or downscaling) and file is very large/long, skip heavy CPU re-encode to avoid timeouts
+  // Skip heavy CPU software re-encoding for medium/large files (VP9/AV1) so downloads start immediately
   const tooLargeToTranscode =
     !videoCompatible &&
-    ((inputStat && inputStat.size > 250 * 1024 * 1024) || probe.durationSec > 600);
+    ((inputStat && inputStat.size > 25 * 1024 * 1024) || probe.durationSec > 60);
   if (tooLargeToTranscode) {
     return inputPath;
   }
@@ -1714,6 +2006,14 @@ function notifyJobListeners(job: DownloadJob) {
 
 function cleanupJob(job: DownloadJob) {
   downloadJobs.delete(job.id);
+  if (job.directStream?.controller) {
+    try {
+      job.directStream.controller.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    job.directStream = null;
+  }
   if (job.activeChild) {
     try {
       job.activeChild.kill("SIGTERM");
@@ -1728,6 +2028,10 @@ function cleanupJob(job: DownloadJob) {
 setInterval(() => {
   const now = Date.now();
   for (const job of downloadJobs.values()) {
+    if (job.directStream && !job.directStream.consumed && now - job.updatedAt > 60_000) {
+      cleanupJob(job);
+      continue;
+    }
     const ttl = job.stage === "ready" || job.stage === "error" ? READY_GRACE_MS : JOB_TTL_MS;
     if (now - job.updatedAt > ttl && job.listeners.size === 0) {
       cleanupJob(job);
@@ -1814,23 +2118,28 @@ function resolveDirectProgressiveDownload(
 
   if (progressive.length === 0) return null;
 
-  // Ensure a higher-resolution split stream doesn't exist when progressive is missing the target tier
-  const hasAnySplitVideo = rawFormats.some((f) => {
-    const vc = String(f.vcodec || "").toLowerCase();
-    const ac = String(f.acodec || "").toLowerCase();
-    return Boolean(vc && vc !== "none") && (!ac || ac === "none");
-  });
+  const splitSides = rawFormats
+    .filter((f) => {
+      const vc = String(f.vcodec || "").toLowerCase();
+      const ac = String(f.acodec || "").toLowerCase();
+      return Boolean(vc && vc !== "none") && (!ac || ac === "none");
+    })
+    .map((f) => getFormatShortSide(f.width || 0, f.height || 0))
+    .filter((s) => s > 0);
 
   if (formatId === "hd") {
     const exact720 = progressive
       .filter((c) => c.shortSide === 720)
       .sort((a, b) => b.isH264 - a.isH264 || b.isAac - a.isAac || b.tbr - a.tbr)[0];
     if (exact720) return toResult(exact720.fmt);
-    if (!hasAnySplitVideo) {
-      const hdRange = progressive
-        .filter((c) => c.shortSide >= 720 && c.shortSide <= 1080)
-        .sort((a, b) => a.shortSide - b.shortSide || b.isH264 - a.isH264 || b.tbr - a.tbr)[0];
-      if (hdRange) return toResult(hdRange.fmt);
+
+    const hdRange = progressive
+      .filter((c) => c.shortSide >= 720 && c.shortSide <= 1080)
+      .sort((a, b) => a.shortSide - b.shortSide || b.isH264 - a.isH264 || b.isAac - a.isAac || b.tbr - a.tbr)[0];
+    if (hdRange) return toResult(hdRange.fmt);
+
+    const hasHdSplit = splitSides.some((s) => s >= 720 && s <= 1080);
+    if (!hasHdSplit) {
       const fallback = progressive
         .filter((c) => c.shortSide <= 1080)
         .sort((a, b) => b.shortSide - a.shortSide || b.isH264 - a.isH264 || b.tbr - a.tbr)[0];
@@ -1841,24 +2150,22 @@ function resolveDirectProgressiveDownload(
 
   if (formatId === "sd") {
     const sdRange = progressive
-      .filter((c) => c.shortSide >= 360 && c.shortSide <= 480)
+      .filter((c) => c.shortSide >= 360 && c.shortSide <= 540)
       .sort((a, b) => b.isH264 - a.isH264 || b.isAac - a.isAac || b.shortSide - a.shortSide || b.tbr - a.tbr)[0];
     if (sdRange) return toResult(sdRange.fmt);
-    if (!hasAnySplitVideo) {
-      const belowSd = progressive
-        .filter((c) => c.shortSide > 0 && c.shortSide <= 540)
-        .sort((a, b) => b.shortSide - a.shortSide || b.isH264 - a.isH264 || b.tbr - a.tbr)[0];
-      if (belowSd) return toResult(belowSd.fmt);
+
+    const hasSdSplit = splitSides.some((s) => s > 0 && s <= 540);
+    if (!hasSdSplit) {
+      const smallestProgressive = [...progressive]
+        .filter((c) => c.shortSide > 0 && c.shortSide <= 720)
+        .sort((a, b) => a.shortSide - b.shortSide || b.isH264 - a.isH264 || b.tbr - a.tbr)[0];
+      if (smallestProgressive) return toResult(smallestProgressive.fmt);
     }
     return null;
   }
 
-  // "best": only direct-fetch if no split video stream has higher resolution
-  const maxSplitSide = rawFormats.reduce((max, f) => {
-    const vc = String(f.vcodec || "").toLowerCase();
-    if (!vc || vc === "none") return max;
-    return Math.max(max, getFormatShortSide(f.width || 0, f.height || 0));
-  }, 0);
+  // "best": direct-fetch if progressive meets or exceeds highest split resolution
+  const maxSplitSide = splitSides.reduce((max, s) => Math.max(max, s), 0);
   const topProgressive = [...progressive].sort(
     (a, b) => b.shortSide - a.shortSide || b.isH264 - a.isH264 || b.isAac - a.isAac || b.tbr - a.tbr
   )[0];
@@ -1866,6 +2173,56 @@ function resolveDirectProgressiveDownload(
     return toResult(topProgressive.fmt);
   }
   return null;
+}
+
+async function openUpstreamMediaStream(
+  mediaUrl: string,
+  extraHeaders?: Record<string, string>,
+  timeoutMs = 8_000
+): Promise<{
+  resp: globalThis.Response;
+  controller: AbortController;
+  contentType: string;
+  contentLength: number | null;
+}> {
+  const headers: Record<string, string> = {
+    "User-Agent": "Mozilla/5.0 (compatible; Vidiporter/1.0)",
+    ...(extraHeaders || {}),
+  };
+  if (mediaUrl.includes("threads") || (!extraHeaders?.Referer && !extraHeaders?.referer)) {
+    headers.Referer = "https://www.threads.com/";
+  }
+
+  const controller = new AbortController();
+  const headerTimer = setTimeout(() => {
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const resp = await fetch(mediaUrl, {
+      headers,
+      redirect: "follow",
+      signal: controller.signal,
+    });
+    clearTimeout(headerTimer);
+
+    if (!resp.ok || !resp.body) {
+      controller.abort();
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+    if (contentType.includes("text/html") || contentType.includes("application/json")) {
+      controller.abort();
+      throw new Error("Upstream returned non-media response.");
+    }
+    const rawLen = Number(resp.headers.get("content-length") || 0);
+    const contentLength = Number.isFinite(rawLen) && rawLen > 0 ? rawLen : null;
+    return { resp, controller, contentType: contentType || "video/mp4", contentLength };
+  } catch (err) {
+    clearTimeout(headerTimer);
+    controller.abort();
+    throw err;
+  }
 }
 
 async function downloadDirectStreamWithProgress(
@@ -2073,7 +2430,7 @@ async function runDownloadJob(job: DownloadJob, url: string, formatId: string): 
         );
       }
     } else {
-      const bin = await ensureYtDlpBinary();
+      const runner = await ensureYtDlpRunner();
       if (job.aborted) return;
 
       const baseArgs = getBaseYtDlpArgs(url);
@@ -2137,6 +2494,7 @@ async function runDownloadJob(job: DownloadJob, url: string, formatId: string): 
         const runWithTarget = async (cachedJsonPath: string | null) => {
           const needInfoJson = isPresetFormat && !probeInfo?.title;
           const progressArgs = [
+            ...runner.prefixArgs,
             ...baseArgs,
             ...fastArgs,
             "--progress",
@@ -2159,7 +2517,7 @@ async function runDownloadJob(job: DownloadJob, url: string, formatId: string): 
             ...(cachedJsonPath ? ["--load-info-json", cachedJsonPath] : [url]),
           ];
 
-          await runYtDlpDownload(bin, progressArgs, {
+          await runYtDlpDownload(runner.cmd, progressArgs, {
             registerChild: (child) => {
               job.activeChild = child;
             },
@@ -2817,8 +3175,81 @@ app.post("/api/download/start", async (req: Request, res: Response) => {
     return;
   }
 
-  const tmpdir = await fsp.mkdtemp(path.join(os.tmpdir(), "vidiporter_"));
   const jobId = crypto.randomUUID();
+
+  // Instant pass-through streaming proxy when a direct progressive MP4 stream is already cached
+  try {
+    let directCandidate: { directUrl: string; headers?: Record<string, string>; title: string } | null = null;
+    if (isThreadsUrl(url)) {
+      const threadsInfo = await fetchThreadsInfoCached(url);
+      const chosen = pickThreadsFormat(threadsInfo.formats, formatId);
+      if (chosen?.directUrl) {
+        directCandidate = {
+          directUrl: chosen.directUrl,
+          headers: { Referer: "https://www.threads.com/" },
+          title: threadsInfo.title || "vidiporter_video",
+        };
+      }
+    } else {
+      const cachedRawInfo = getCachedYtDlpRawInfo(url);
+      const probeInfo = cachedRawInfo ? unwrapInfo(cachedRawInfo) : null;
+      const picked = resolveDirectProgressiveDownload(probeInfo, formatId, url);
+      if (picked) {
+        directCandidate = {
+          directUrl: picked.directUrl,
+          headers: picked.headers,
+          title: probeInfo?.title || "vidiporter_video",
+        };
+      }
+    }
+
+    if (directCandidate) {
+      const opened = await openUpstreamMediaStream(directCandidate.directUrl, directCandidate.headers, 8_000);
+      const filename = sanitizeFilename(directCandidate.title, "mp4");
+      const job: DownloadJob = {
+        id: jobId,
+        tmpdir: "",
+        filePath: null,
+        filename,
+        filesize: opened.contentLength,
+        stage: "ready",
+        percent: 100,
+        downloadedBytes: opened.contentLength,
+        totalBytes: opened.contentLength,
+        speedBytes: null,
+        etaSeconds: 0,
+        error: null,
+        aborted: false,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        activeChild: null,
+        listeners: new Set(),
+        directStream: {
+          directUrl: directCandidate.directUrl,
+          headers: directCandidate.headers,
+          resp: opened.resp,
+          controller: opened.controller,
+          contentType: opened.contentType,
+          consumed: false,
+        },
+      };
+      downloadJobs.set(jobId, job);
+      res.status(202).json({
+        job_id: jobId,
+        direct_stream: true,
+        filename,
+        filesize: opened.contentLength,
+      });
+      return;
+    }
+  } catch {
+    if (isThreadsUrl(url)) {
+      invalidateExtractionCache(url);
+    }
+    // Fall back to standard yt-dlp background job below
+  }
+
+  const tmpdir = await fsp.mkdtemp(path.join(os.tmpdir(), "vidiporter_"));
   const job: DownloadJob = {
     id: jobId,
     tmpdir,
@@ -2837,12 +3268,13 @@ app.post("/api/download/start", async (req: Request, res: Response) => {
     updatedAt: Date.now(),
     activeChild: null,
     listeners: new Set(),
+    directStream: null,
   };
 
   downloadJobs.set(jobId, job);
   void runDownloadJob(job, url, formatId);
 
-  res.status(202).json({ job_id: jobId });
+  res.status(202).json({ job_id: jobId, direct_stream: false });
 });
 
 app.get("/api/download/status/:jobId", (req: Request, res: Response) => {
@@ -2930,7 +3362,89 @@ function buildContentDisposition(filename: string): string {
 
 async function handleDownloadFile(req: Request, res: Response): Promise<void> {
   const job = downloadJobs.get(String(req.params.jobId || ""));
-  if (!job || job.stage !== "ready" || !job.filePath) {
+  if (!job || job.stage !== "ready") {
+    res.status(404).json({ error: "Download file is not ready or has expired." });
+    return;
+  }
+
+  if (job.directStream) {
+    job.updatedAt = Date.now();
+    req.setTimeout(0);
+    res.setTimeout(0);
+
+    res.setHeader("Content-Type", job.directStream.contentType || getContentTypeForFilename(job.filename));
+    res.setHeader("Content-Disposition", buildContentDisposition(job.filename));
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    if (job.filesize && job.filesize > 0) {
+      res.setHeader("X-File-Size", String(job.filesize));
+    }
+
+    if (req.method === "HEAD") {
+      if (job.filesize && job.filesize > 0) {
+        res.setHeader("Content-Length", String(job.filesize));
+      }
+      res.status(200).end();
+      return;
+    }
+
+    let upstreamResp = !job.directStream.consumed ? job.directStream.resp : null;
+    let upstreamController = !job.directStream.consumed ? job.directStream.controller : null;
+    job.directStream.consumed = true;
+    job.directStream.resp = null;
+
+    if (!upstreamResp || !upstreamResp.body) {
+      try {
+        const reopened = await openUpstreamMediaStream(
+          job.directStream.directUrl,
+          job.directStream.headers,
+          15_000
+        );
+        upstreamResp = reopened.resp;
+        upstreamController = reopened.controller;
+        job.directStream.controller = upstreamController;
+      } catch {
+        res.status(502).json({ error: "Upstream media stream expired. Please retry the download." });
+        return;
+      }
+    }
+
+    const len = job.filesize ?? (Number(upstreamResp.headers.get("content-length") || 0) || null);
+    if (len && len > 0 && len <= 28 * 1024 * 1024) {
+      res.setHeader("Content-Length", String(len));
+    } else {
+      res.removeHeader("Content-Length");
+    }
+
+    res.status(200);
+    const nodeStream = Readable.fromWeb(upstreamResp.body as WebReadableStream<Uint8Array>);
+    let finished = false;
+    res.on("finish", () => {
+      finished = true;
+      job.updatedAt = Date.now();
+    });
+    res.on("close", () => {
+      if (!finished) {
+        try {
+          upstreamController?.abort();
+        } catch {
+          // Ignore
+        }
+        nodeStream.destroy();
+      }
+    });
+    nodeStream.on("error", () => {
+      if (!res.headersSent) {
+        res.status(502).json({ error: "Failed to stream video file." });
+      } else {
+        res.destroy();
+      }
+    });
+    nodeStream.pipe(res);
+    return;
+  }
+
+  if (!job.filePath) {
     res.status(404).json({ error: "Download file is not ready or has expired." });
     return;
   }
@@ -3087,7 +3601,7 @@ app.post("/api/download", async (req: Request, res: Response) => {
         await downloadDirectStreamWithProgress(freshChosen.directUrl, rawPath);
       }
     } else {
-      const bin = await ensureYtDlpBinary();
+      const runner = await ensureYtDlpRunner();
       const baseArgs = getBaseYtDlpArgs(url);
 
       const isPresetFormat = formatId === "best" || formatId === "hd" || formatId === "sd";
@@ -3132,7 +3646,8 @@ app.post("/api/download", async (req: Request, res: Response) => {
         const fastArgs = getFastDownloadArgs();
         const runDirectYtDlp = async (cachedJsonPath: string | null) => {
           const needInfoJson = isPresetFormat && !probeInfo?.title;
-          await runYtDlpDownload(bin, [
+          await runYtDlpDownload(runner.cmd, [
+            ...runner.prefixArgs,
             ...baseArgs,
             ...fastArgs,
             "-S",
@@ -3212,5 +3727,5 @@ app.post("/api/download", async (req: Request, res: Response) => {
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Vidiporter server running on http://0.0.0.0:${PORT}`);
-  void ensureYtDlpBinary().catch(() => {});
+  void warmYtDlpRuntime();
 });

@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from ipaddress import ip_address
 from urllib.parse import quote, urlparse
 
-from flask import Flask, Response, jsonify, render_template, request, send_file
+from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
 from flask_cors import CORS
 import yt_dlp
 from yt_dlp.utils import DownloadError, ExtractorError
@@ -1214,44 +1214,32 @@ def ensure_mobile_compatible_mp4(
     if not probe["vcodec"]:
         return input_path
 
-    short_side = _get_short_side(probe["width"], probe["height"])
-    is_portrait = probe["width"] > 0 and probe["height"] > probe["width"]
-
-    target_scale_dim = 0
-    if quality_mode == "sd" and short_side > 540:
-        target_scale_dim = 480
-    elif quality_mode == "hd" and short_side > 1080:
-        target_scale_dim = 720
-
-    needs_scale = target_scale_dim > 0
     is_h264_copyable = (
-        not needs_scale
-        and probe["vcodec"] == "h264"
+        probe["vcodec"] == "h264"
         and (not probe["pix_fmt"] or probe["pix_fmt"] in ("yuv420p", "yuvj420p"))
     )
     is_hevc_copyable = (
-        not needs_scale
-        and probe["vcodec"] in ("hevc", "h265")
+        probe["vcodec"] in ("hevc", "h265")
         and (not probe["pix_fmt"] or probe["pix_fmt"] in ("yuv420p", "yuvj420p", "yuv420p10le"))
     )
     video_ok = is_h264_copyable or is_hevc_copyable
-    audio_ok = (not needs_scale) and ((not probe["acodec"]) or probe["acodec"] in ("aac", "mp3"))
-
-    input_ext = os.path.splitext(input_path)[1].lower()
-    if (
-        input_ext in (".mp4", ".m4v")
-        and not needs_scale
-        and (is_h264_copyable or (is_hevc_copyable and probe["vtag"] == "hvc1"))
-        and audio_ok
-        and _has_mp4_faststart(input_path)
-    ):
-        return input_path
+    audio_ok = (not probe["acodec"]) or probe["acodec"] in ("aac", "mp3")
 
     try:
         input_size = os.path.getsize(input_path)
     except OSError:
         input_size = 0
-    if not video_ok and (input_size > 250 * 1024 * 1024 or probe["duration"] > 600):
+
+    input_ext = os.path.splitext(input_path)[1].lower()
+    if (
+        input_ext in (".mp4", ".m4v")
+        and (is_h264_copyable or (is_hevc_copyable and probe["vtag"] == "hvc1"))
+        and audio_ok
+        and (input_size > 40 * 1024 * 1024 or _has_mp4_faststart(input_path))
+    ):
+        return input_path
+
+    if not video_ok and (input_size > 25 * 1024 * 1024 or probe["duration"] > 60):
         return input_path
 
     output_path = os.path.join(tmpdir, "mobile_ready.mp4")
@@ -1274,9 +1262,6 @@ def ensure_mobile_compatible_mp4(
             if is_hevc_copyable:
                 args.extend(["-tag:v", "hvc1"])
         else:
-            if needs_scale:
-                scale_filter = f"scale={target_scale_dim}:-2" if is_portrait else f"scale=-2:{target_scale_dim}"
-                args.extend(["-vf", scale_filter])
             crf = "26" if quality_mode == "sd" else "24"
             args.extend(
                 [
@@ -1531,6 +1516,15 @@ def _notify_job(job: dict) -> None:
 def _cleanup_job(job: dict) -> None:
     with _jobs_lock:
         _download_jobs.pop(job["id"], None)
+    ds = job.get("direct_stream")
+    if ds:
+        resp = ds.get("resp")
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        job["direct_stream"] = None
     proc = job.get("active_proc")
     if proc:
         try:
@@ -1538,7 +1532,8 @@ def _cleanup_job(job: dict) -> None:
         except Exception:
             pass
         job["active_proc"] = None
-    shutil.rmtree(job["tmpdir"], ignore_errors=True)
+    if job.get("tmpdir"):
+        shutil.rmtree(job["tmpdir"], ignore_errors=True)
 
 
 def _prune_expired_jobs() -> None:
@@ -1546,6 +1541,10 @@ def _prune_expired_jobs() -> None:
     with _jobs_lock:
         expired = []
         for j in _download_jobs.values():
+            ds = j.get("direct_stream")
+            if ds and not ds.get("consumed") and j["updated_at"] < (now - 60):
+                expired.append(j)
+                continue
             ttl = _READY_GRACE_SECONDS if j["stage"] in ("ready", "error") else _JOB_TTL_SECONDS
             if j["updated_at"] < (now - ttl) and not j["listeners"]:
                 expired.append(j)
@@ -1623,22 +1622,25 @@ def _resolve_direct_progressive_download(probe_info: dict | None, format_id: str
     if not progressive:
         return None
 
-    has_split_video = any(
-        bool(str(f.get("vcodec") or "").lower() not in ("", "none"))
-        and str(f.get("acodec") or "").lower() in ("", "none")
+    split_sides = [
+        _get_short_side(f.get("width"), f.get("height"))
         for f in raw_formats
-    )
+        if str(f.get("vcodec") or "").lower() not in ("", "none")
+        and str(f.get("acodec") or "").lower() in ("", "none")
+    ]
+    split_sides = [s for s in split_sides if s > 0]
 
     if format_id == "hd":
         exact720 = [c for c in progressive if c[1] == 720]
         if exact720:
             pick = max(exact720, key=lambda c: (c[2], c[3], c[4]))
             return to_result(pick[0])
-        if not has_split_video:
-            hd_range = [c for c in progressive if 720 <= c[1] <= 1080]
-            if hd_range:
-                pick = min(hd_range, key=lambda c: (c[1], -c[2], -c[4]))
-                return to_result(pick[0])
+        hd_range = [c for c in progressive if 720 <= c[1] <= 1080]
+        if hd_range:
+            pick = min(hd_range, key=lambda c: (c[1], -c[2], -c[3], -c[4]))
+            return to_result(pick[0])
+        has_hd_split = any(720 <= s <= 1080 for s in split_sides)
+        if not has_hd_split:
             fallback = [c for c in progressive if c[1] <= 1080]
             if fallback:
                 pick = max(fallback, key=lambda c: (c[1], c[2], c[4]))
@@ -1646,29 +1648,47 @@ def _resolve_direct_progressive_download(probe_info: dict | None, format_id: str
         return None
 
     if format_id == "sd":
-        sd_range = [c for c in progressive if 360 <= c[1] <= 480]
+        sd_range = [c for c in progressive if 360 <= c[1] <= 540]
         if sd_range:
             pick = max(sd_range, key=lambda c: (c[2], c[3], c[1], c[4]))
             return to_result(pick[0])
-        if not has_split_video:
-            below_sd = [c for c in progressive if 0 < c[1] <= 540]
-            if below_sd:
-                pick = max(below_sd, key=lambda c: (c[1], c[2], c[4]))
+        has_sd_split = any(0 < s <= 540 for s in split_sides)
+        if not has_sd_split:
+            smallest_prog = [c for c in progressive if 0 < c[1] <= 720]
+            if smallest_prog:
+                pick = min(smallest_prog, key=lambda c: (c[1], -c[2], -c[4]))
                 return to_result(pick[0])
         return None
 
-    max_split_side = max(
-        (
-            _get_short_side(f.get("width"), f.get("height"))
-            for f in raw_formats
-            if str(f.get("vcodec") or "").lower() not in ("", "none")
-        ),
-        default=0,
-    )
+    max_split_side = max(split_sides, default=0)
     top_prog = max(progressive, key=lambda c: (c[1], c[2], c[3], c[4]))
     if top_prog[1] >= max_split_side:
         return to_result(top_prog[0])
     return None
+
+
+def _open_upstream_media_stream(
+    media_url: str,
+    extra_headers: dict[str, str] | None = None,
+    timeout: int = 8,
+):
+    opener = _build_url_opener()
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; Vidiporter/1.0)",
+        **(extra_headers or {}),
+    }
+    if "threads" in media_url or ("Referer" not in headers and "referer" not in headers):
+        headers["Referer"] = "https://www.threads.com/"
+
+    req = urllib.request.Request(media_url, headers=headers)
+    resp = opener.open(req, timeout=timeout)
+    content_type = (resp.headers.get("Content-Type") or "video/mp4").split(";")[0].strip().lower()
+    if "text/html" in content_type or "application/json" in content_type:
+        resp.close()
+        raise DownloadError("Upstream returned non-media response.")
+    raw_len = resp.headers.get("Content-Length")
+    content_length = int(raw_len) if raw_len and raw_len.isdigit() and int(raw_len) > 0 else None
+    return resp, content_type, content_length
 
 
 def _run_download_job(job: dict, url: str, format_id: str) -> None:
@@ -1926,6 +1946,75 @@ def api_download_start():
         return jsonify({"error": "Invalid format_id."}), 400
 
     job_id = uuid.uuid4().hex
+
+    try:
+        direct_candidate = None
+        if is_threads_url(url):
+            threads_info = _fetch_threads_info_cached(url)
+            chosen = pick_threads_format(threads_info["formats"], format_id) or (threads_info["formats"][0] if threads_info["formats"] else None)
+            if chosen:
+                direct_candidate = (
+                    chosen["direct_url"],
+                    {"Referer": "https://www.threads.com/"},
+                    threads_info.get("title") or "vidiporter_video",
+                )
+        else:
+            cached_raw_info = _get_cached_ytdlp_raw_info(url)
+            probe_info = unwrap_info(cached_raw_info) if cached_raw_info else None
+            picked = _resolve_direct_progressive_download(probe_info, format_id, url)
+            if picked:
+                direct_candidate = (
+                    picked[0],
+                    picked[1],
+                    (probe_info or {}).get("title") or "vidiporter_video",
+                )
+
+        if direct_candidate:
+            resp, content_type, content_length = _open_upstream_media_stream(
+                direct_candidate[0],
+                direct_candidate[1],
+                timeout=8,
+            )
+            filename = sanitize_filename(direct_candidate[2], "mp4")
+            job = {
+                "id": job_id,
+                "tmpdir": "",
+                "file_path": None,
+                "filename": filename,
+                "filesize": content_length,
+                "stage": "ready",
+                "percent": 100,
+                "downloaded_bytes": content_length,
+                "total_bytes": content_length,
+                "speed_bytes": None,
+                "eta_seconds": 0,
+                "error": None,
+                "aborted": False,
+                "updated_at": time.time(),
+                "active_proc": None,
+                "listeners": set(),
+                "direct_stream": {
+                    "direct_url": direct_candidate[0],
+                    "headers": direct_candidate[1],
+                    "resp": resp,
+                    "content_type": content_type,
+                    "consumed": False,
+                },
+            }
+            with _jobs_lock:
+                _download_jobs[job_id] = job
+            return jsonify(
+                {
+                    "job_id": job_id,
+                    "direct_stream": True,
+                    "filename": filename,
+                    "filesize": content_length,
+                }
+            ), 202
+    except Exception:
+        if is_threads_url(url):
+            _invalidate_extraction_cache(url)
+
     tmpdir = tempfile.mkdtemp(prefix="vidiporter_")
     job = {
         "id": job_id,
@@ -1944,6 +2033,7 @@ def api_download_start():
         "updated_at": time.time(),
         "active_proc": None,
         "listeners": set(),
+        "direct_stream": None,
     }
     with _jobs_lock:
         _download_jobs[job_id] = job
@@ -1951,7 +2041,7 @@ def api_download_start():
     worker = threading.Thread(target=_run_download_job, args=(job, url, format_id), daemon=True)
     worker.start()
 
-    return jsonify({"job_id": job_id}), 202
+    return jsonify({"job_id": job_id, "direct_stream": False}), 202
 
 
 @app.get("/api/download/status/<job_id>")
@@ -2001,12 +2091,74 @@ def api_download_progress(job_id: str):
     )
 
 
-@app.get("/api/download/file/<job_id>")
+@app.route("/api/download/file/<job_id>", methods=["GET", "HEAD"])
 def api_download_file(job_id: str):
     _prune_expired_jobs()
     with _jobs_lock:
         job = _download_jobs.get(job_id)
-    if not job or job["stage"] != "ready" or not job["file_path"] or not os.path.isfile(job["file_path"]):
+    if not job or job["stage"] != "ready":
+        return jsonify({"error": "Download file is not ready or has expired."}), 404
+
+    ds = job.get("direct_stream")
+    if ds:
+        job["updated_at"] = time.time()
+        ascii_name = re.sub(r"[^\x20-\x7E]", "_", job["filename"]).replace('"', "_").replace("\\", "_") or "vidiporter_video.mp4"
+        encoded_name = quote(job["filename"], safe="")
+        disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_name}"
+
+        if request.method == "HEAD":
+            head_resp = Response(b"", status=200, mimetype=ds.get("content_type") or "video/mp4")
+            head_resp.headers["Content-Disposition"] = disposition
+            head_resp.headers["Cache-Control"] = "no-store"
+            head_resp.headers["X-Content-Type-Options"] = "nosniff"
+            if job.get("filesize"):
+                head_resp.headers["X-File-Size"] = str(job["filesize"])
+                head_resp.headers["Content-Length"] = str(job["filesize"])
+            return head_resp
+
+        upstream_resp = ds.get("resp") if not ds.get("consumed") else None
+        ds["consumed"] = True
+        ds["resp"] = None
+
+        if upstream_resp is None:
+            try:
+                upstream_resp, _, _ = _open_upstream_media_stream(
+                    ds["direct_url"],
+                    ds.get("headers"),
+                    timeout=15,
+                )
+            except Exception:
+                return jsonify({"error": "Upstream media stream expired. Please retry the download."}), 502
+
+        def generate():
+            try:
+                while True:
+                    chunk = upstream_resp.read(131072)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                try:
+                    upstream_resp.close()
+                except Exception:
+                    pass
+                job["updated_at"] = time.time()
+
+        stream_resp = Response(
+            stream_with_context(generate()),
+            status=200,
+            mimetype=ds.get("content_type") or "video/mp4",
+        )
+        stream_resp.headers["Content-Disposition"] = disposition
+        stream_resp.headers["Cache-Control"] = "no-store"
+        stream_resp.headers["X-Content-Type-Options"] = "nosniff"
+        if job.get("filesize"):
+            stream_resp.headers["X-File-Size"] = str(job["filesize"])
+            if job["filesize"] <= 28 * 1024 * 1024:
+                stream_resp.headers["Content-Length"] = str(job["filesize"])
+        return stream_resp
+
+    if not job["file_path"] or not os.path.isfile(job["file_path"]):
         return jsonify({"error": "Download file is not ready or has expired."}), 404
 
     job["updated_at"] = time.time()

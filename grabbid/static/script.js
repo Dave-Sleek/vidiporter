@@ -1331,97 +1331,45 @@
       }
 
       session.jobId = startData.job_id;
+      const fileUrl = `/api/download/file/${encodeURIComponent(session.jobId)}`;
+
+      if (startData.direct_stream) {
+        const directSize = typeof startData.filesize === "number" ? startData.filesize : 0;
+        const directName =
+          startData.filename ||
+          parseFilenameFromHeader(null, currentVideoTitle, expectedExt);
+
+        showDirectSaveButton(fileUrl, directName, directSize);
+        triggerNativeFileDownload(fileUrl);
+        updateProgressUI({
+          label: t("progress.ready_native"),
+          percent: 100,
+          indeterminate: false,
+          sizeText: directSize > 0 ? formatFilesize(directSize) : "",
+          speedEtaText: directName,
+          complete: true,
+        });
+        return;
+      }
+
       const readyStatus = await waitForServerJob(session.jobId, session);
       if (session.cancelled) return;
 
-      const fileUrl = `/api/download/file/${encodeURIComponent(session.jobId)}`;
       const filesize = readyStatus && typeof readyStatus.filesize === "number" ? readyStatus.filesize : 0;
       const readyFilename =
         (readyStatus && readyStatus.filename) ||
         parseFilenameFromHeader(null, currentVideoTitle, expectedExt);
 
       showDirectSaveButton(fileUrl, readyFilename, filesize);
-
-      if (filesize === 0 || filesize > DIRECT_NATIVE_THRESHOLD) {
-        triggerNativeFileDownload(fileUrl);
-        updateProgressUI({
-          label: t("progress.ready_native"),
-          percent: 100,
-          indeterminate: false,
-          sizeText: filesize > 0 ? formatFilesize(filesize) : "",
-          speedEtaText: readyFilename,
-          complete: true,
-        });
-        return;
-      }
-
-      setButtonProgress(btn, t("results.downloading"), true);
+      triggerNativeFileDownload(fileUrl);
       updateProgressUI({
-        label: t("progress.transferring"),
-        percent: Math.max(session.maxOverallPct, 85),
+        label: t("progress.ready_native"),
+        percent: 100,
         indeterminate: false,
-        sizeText: formatFilesize(filesize),
-        speedEtaText: "",
-        complete: false,
+        sizeText: filesize > 0 ? formatFilesize(filesize) : "",
+        speedEtaText: readyFilename,
+        complete: true,
       });
-
-      try {
-        const fileResp = await fetch(fileUrl, {
-          signal: session.abortController.signal,
-        });
-
-        if (!fileResp.ok) {
-          throw new Error("FETCH_FALLBACK");
-        }
-
-        const blob = await receiveFileWithProgress(fileResp, filesize, session);
-        if (session.cancelled) return;
-
-        const disposition = fileResp.headers.get("Content-Disposition");
-        const filename = parseFilenameFromHeader(
-          disposition,
-          readyFilename.replace(/\.[^.]+$/, ""),
-          expectedExt
-        );
-
-        const blobUrl = URL.createObjectURL(blob);
-        const tempLink = document.createElement("a");
-        tempLink.href = blobUrl;
-        tempLink.download = filename;
-        tempLink.style.display = "none";
-        document.body.appendChild(tempLink);
-        tempLink.click();
-        document.body.removeChild(tempLink);
-
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
-
-        updateProgressUI({
-          label: t("progress.complete"),
-          percent: 100,
-          indeterminate: false,
-          sizeText: formatFilesize(blob.size),
-          speedEtaText: filename,
-          complete: true,
-        });
-      } catch (transferErr) {
-        if (
-          session.cancelled ||
-          (transferErr && transferErr.message === "CANCELLED") ||
-          (transferErr && transferErr.name === "AbortError")
-        ) {
-          throw transferErr;
-        }
-        // Seamless native browser download fallback if JS stream fetch fails
-        triggerNativeFileDownload(fileUrl);
-        updateProgressUI({
-          label: t("progress.ready_native"),
-          percent: 100,
-          indeterminate: false,
-          sizeText: filesize > 0 ? formatFilesize(filesize) : "",
-          speedEtaText: readyFilename,
-          complete: true,
-        });
-      }
     } catch (err) {
       if (session.cancelled || (err && err.message === "CANCELLED") || (err && err.name === "AbortError")) {
         hideProgressPanel();
