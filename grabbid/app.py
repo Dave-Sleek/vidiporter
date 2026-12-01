@@ -1444,6 +1444,47 @@ def robots_txt():
     return resp
 
 
+@app.get("/manifest.webmanifest")
+@app.get("/manifest.json")
+def pwa_manifest():
+    resp = send_file(os.path.join(BASE_DIR, "static", "manifest.webmanifest"), mimetype="application/manifest+json")
+    resp.headers["Cache-Control"] = "public, max-age=3600"
+    return resp
+
+
+@app.get("/sw.js")
+def pwa_sw():
+    resp = send_file(os.path.join(BASE_DIR, "static", "sw.js"), mimetype="application/javascript")
+    resp.headers["Service-Worker-Allowed"] = "/"
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+@app.get("/icon.svg")
+def pwa_icon_svg():
+    resp = send_file(os.path.join(BASE_DIR, "static", "icon.svg"), mimetype="image/svg+xml")
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
+
+
+@app.get("/icon-maskable.svg")
+def pwa_icon_maskable_svg():
+    resp = send_file(os.path.join(BASE_DIR, "static", "icon-maskable.svg"), mimetype="image/svg+xml")
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
+
+
+@app.get("/apple-touch-icon.png")
+@app.get("/pwa-192x192.png")
+@app.get("/pwa-512x512.png")
+@app.get("/pwa-maskable-512x512.png")
+def pwa_png_icons():
+    filename = request.path.lstrip("/")
+    resp = send_file(os.path.join(BASE_DIR, "static", filename), mimetype="image/png")
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
+
+
 @app.post("/api/info")
 def api_info():
     allowed, retry_after = check_rate_limit()

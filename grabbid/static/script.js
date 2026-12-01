@@ -60,8 +60,11 @@
   const progressSizeText = document.getElementById("progressSizeText");
   const progressSpeedEta = document.getElementById("progressSpeedEta");
   const progressSaveWrap = document.getElementById("progressSaveWrap");
+  const saveToPhotosBtn = document.getElementById("saveToPhotosBtn");
+  const saveToPhotosLabel = document.getElementById("saveToPhotosLabel");
   const directSaveLink = document.getElementById("directSaveLink");
   const directSaveLabel = document.getElementById("directSaveLabel");
+  const iosSaveHint = document.getElementById("iosSaveHint");
   const nativeDownloadFrame = document.getElementById("nativeDownloadFrame");
 
   const trendingSection = document.getElementById("trendingNow");
@@ -76,6 +79,7 @@
     : [];
 
   const DIRECT_NATIVE_THRESHOLD = 20 * 1024 * 1024;
+  const IOS_SHARE_MAX_BYTES = 120 * 1024 * 1024;
 
   let currentVideoUrl = "";
   let currentVideoTitle = "downlofy_video";
@@ -86,6 +90,8 @@
   let isCopiedFeedbackActive = false;
   let isQrCopiedFeedbackActive = false;
   let activeDownloadSession = null;
+  let readyShareFile = null;
+  let readyBlobUrl = null;
   let activeTrendingCategory = "all";
   let trendingAbortController = null;
 
@@ -975,8 +981,61 @@
     return `${formatFilesize(bytesPerSec)}/s`;
   }
 
+  function isIOSDevice() {
+    const ua = (navigator.userAgent || "").toLowerCase();
+    return (
+      /iphone|ipad|ipod/.test(ua) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+    );
+  }
+
+  function supportsIOSFileShare() {
+    if (typeof navigator.share !== "function" || typeof navigator.canShare !== "function") {
+      return false;
+    }
+    try {
+      const probe = new File(["downlofy"], "video.mp4", { type: "video/mp4" });
+      return navigator.canShare({ files: [probe] });
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function ensureMp4Filename(rawName) {
+    const cleaned = (rawName || "downlofy_video").trim();
+    const base = cleaned.replace(/\.[^./\\]+$/, "");
+    return `${base || "downlofy_video"}.mp4`;
+  }
+
+  function revokeReadyBlobUrl() {
+    if (readyBlobUrl) {
+      try {
+        URL.revokeObjectURL(readyBlobUrl);
+      } catch (_) {
+        // ignore
+      }
+      readyBlobUrl = null;
+    }
+  }
+
   function showProgressPanel() {
     if (!downloadProgress) return;
+    readyShareFile = null;
+    revokeReadyBlobUrl();
+    if (saveToPhotosBtn) {
+      saveToPhotosBtn.hidden = true;
+      saveToPhotosBtn.classList.remove("is-highlighted");
+    }
+    if (iosSaveHint) {
+      iosSaveHint.hidden = true;
+      iosSaveHint.textContent = "";
+    }
+    if (directSaveLink) {
+      directSaveLink.classList.remove("is-secondary");
+    }
+    if (progressSaveWrap) {
+      progressSaveWrap.hidden = true;
+    }
     downloadProgress.hidden = false;
     downloadProgress.classList.remove("is-complete");
     if (progressSpinner) progressSpinner.hidden = false;
@@ -986,6 +1045,8 @@
 
   function hideProgressPanel() {
     if (!downloadProgress) return;
+    readyShareFile = null;
+    revokeReadyBlobUrl();
     downloadProgress.hidden = true;
     downloadProgress.classList.remove("is-complete");
     if (progressFill) progressFill.style.width = "0%";
@@ -997,21 +1058,64 @@
     if (progressSizeText) progressSizeText.textContent = "";
     if (progressSpeedEta) progressSpeedEta.textContent = "";
     if (progressSaveWrap) progressSaveWrap.hidden = true;
+    if (saveToPhotosBtn) {
+      saveToPhotosBtn.hidden = true;
+      saveToPhotosBtn.classList.remove("is-highlighted");
+    }
+    if (iosSaveHint) {
+      iosSaveHint.hidden = true;
+      iosSaveHint.textContent = "";
+    }
     if (directSaveLink) {
       directSaveLink.setAttribute("href", "#");
+      directSaveLink.classList.remove("is-secondary");
     }
   }
 
-  function showDirectSaveButton(fileUrl, filename, filesize) {
+  function showDirectSaveButton(fileUrl, filename, filesize, options = {}) {
     if (!progressSaveWrap || !directSaveLink) return;
     directSaveLink.setAttribute("href", fileUrl);
     if (filename) {
       directSaveLink.setAttribute("download", filename);
     }
-    if (directSaveLabel) {
-      directSaveLabel.textContent =
-        filesize > 0 ? `${t("progress.save_file")} (${formatFilesize(filesize)})` : t("progress.save_file");
+
+    const hasPhotosBtn = Boolean(options.shareFile && saveToPhotosBtn);
+    if (hasPhotosBtn) {
+      readyShareFile = options.shareFile;
+      if (saveToPhotosLabel) {
+        saveToPhotosLabel.textContent = t("progress.save_photos");
+      }
+      saveToPhotosBtn.hidden = false;
+      saveToPhotosBtn.classList.toggle("is-highlighted", Boolean(options.highlightPhotosBtn));
+      directSaveLink.classList.add("is-secondary");
+      if (directSaveLabel) {
+        directSaveLabel.textContent =
+          filesize > 0 ? `${t("progress.save_files")} (${formatFilesize(filesize)})` : t("progress.save_files");
+      }
+    } else {
+      readyShareFile = null;
+      if (saveToPhotosBtn) {
+        saveToPhotosBtn.hidden = true;
+        saveToPhotosBtn.classList.remove("is-highlighted");
+      }
+      directSaveLink.classList.remove("is-secondary");
+      if (directSaveLabel) {
+        const labelKey = options.useFilesLabel ? "progress.save_files" : "progress.save_file";
+        directSaveLabel.textContent =
+          filesize > 0 ? `${t(labelKey)} (${formatFilesize(filesize)})` : t(labelKey);
+      }
     }
+
+    if (iosSaveHint) {
+      if (options.hintText) {
+        iosSaveHint.textContent = options.hintText;
+        iosSaveHint.hidden = false;
+      } else {
+        iosSaveHint.textContent = "";
+        iosSaveHint.hidden = true;
+      }
+    }
+
     progressSaveWrap.hidden = false;
   }
 
@@ -1060,6 +1164,8 @@
 
   function cancelActiveDownload() {
     const session = activeDownloadSession;
+    readyShareFile = null;
+    revokeReadyBlobUrl();
     if (!session) return;
     session.cancelled = true;
     if (session.eventSource) {
@@ -1231,9 +1337,10 @@
     });
   }
 
-  async function receiveFileWithProgress(fileResp, fallbackTotalBytes, session) {
+  async function receiveFileWithProgress(fileResp, fallbackTotalBytes, session, basePct = 85, stageLabel) {
     const headerLength = Number(fileResp.headers.get("Content-Length") || fileResp.headers.get("X-File-Size") || 0);
     const totalBytes = headerLength > 0 ? headerLength : fallbackTotalBytes || 0;
+    const labelText = stageLabel || t("progress.transferring");
 
     if (!fileResp.body || typeof fileResp.body.getReader !== "function") {
       return await fileResp.blob();
@@ -1243,6 +1350,7 @@
     const chunks = [];
     let receivedBytes = 0;
     const startedAt = performance.now();
+    const rangePct = Math.max(5, 99 - basePct);
 
     while (true) {
       const { done, value } = await reader.read();
@@ -1262,14 +1370,14 @@
         const elapsedSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
         const speedBytes = receivedBytes / elapsedSec;
         const transferPct = totalBytes > 0 ? Math.min(100, Math.round((receivedBytes / totalBytes) * 100)) : 50;
-        const overallPct = Math.max(session.maxOverallPct, 85 + Math.round((transferPct / 100) * 15));
+        const overallPct = Math.max(session.maxOverallPct, basePct + Math.round((transferPct / 100) * rangePct));
         session.maxOverallPct = overallPct;
 
         const remainingBytes = totalBytes > receivedBytes ? totalBytes - receivedBytes : 0;
         const etaSec = speedBytes > 0 && remainingBytes > 0 ? remainingBytes / speedBytes : null;
 
         updateProgressUI({
-          label: t("progress.transferring"),
+          label: labelText,
           percent: overallPct,
           indeterminate: totalBytes <= 0,
           sizeText: totalBytes > 0 ? `${formatFilesize(receivedBytes)} / ${formatFilesize(totalBytes)}` : formatFilesize(receivedBytes),
@@ -1280,7 +1388,75 @@
     }
 
     return new Blob(chunks, {
-      type: fileResp.headers.get("Content-Type") || "application/octet-stream",
+      type: fileResp.headers.get("Content-Type") || "video/mp4",
+    });
+  }
+
+  async function deliverVideoForIOSPhotos(fileUrl, filename, filesize, session, isDirectStream) {
+    const basePct = isDirectStream ? 15 : 85;
+    updateProgressUI({
+      label: t("progress.preparing_photos"),
+      percent: Math.max(session.maxOverallPct, basePct),
+      indeterminate: filesize <= 0,
+      sizeText: filesize > 0 ? formatFilesize(filesize) : "",
+      speedEtaText: "",
+      complete: false,
+    });
+
+    const fileResp = await fetch(fileUrl, {
+      signal: session.abortController.signal,
+    });
+    if (!fileResp.ok) {
+      throw new Error(t("err.download_failed"));
+    }
+
+    const blob = await receiveFileWithProgress(
+      fileResp,
+      filesize,
+      session,
+      basePct,
+      t("progress.preparing_photos")
+    );
+    if (session.cancelled) return;
+    if (!blob || blob.size === 0) {
+      throw new Error(t("err.download_failed"));
+    }
+
+    const mp4Filename = ensureMp4Filename(filename);
+    const mp4Blob = blob.type === "video/mp4" ? blob : new Blob([blob], { type: "video/mp4" });
+    const mp4File = new File([mp4Blob], mp4Filename, { type: "video/mp4" });
+    const actualSize = mp4File.size || filesize;
+
+    revokeReadyBlobUrl();
+    readyBlobUrl = URL.createObjectURL(mp4Blob);
+
+    let sharedDirectly = false;
+    let needsTap = false;
+
+    try {
+      await navigator.share({ files: [mp4File] });
+      sharedDirectly = true;
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        needsTap = true;
+      } else {
+        needsTap = true;
+      }
+    }
+
+    showDirectSaveButton(readyBlobUrl, mp4Filename, actualSize, {
+      shareFile: mp4File,
+      highlightPhotosBtn: needsTap,
+      hintText: t("progress.photos_hint"),
+    });
+
+    updateProgressUI({
+      label: sharedDirectly ? t("progress.complete") : t("progress.tap_save_photos"),
+      percent: 100,
+      indeterminate: false,
+      sizeText: actualSize > 0 ? formatFilesize(actualSize) : "",
+      speedEtaText: mp4Filename,
+      complete: true,
     });
   }
 
@@ -1333,41 +1509,68 @@
       session.jobId = startData.job_id;
       const fileUrl = `/api/download/file/${encodeURIComponent(session.jobId)}`;
 
-      if (startData.direct_stream) {
-        const directSize = typeof startData.filesize === "number" ? startData.filesize : 0;
-        const directName =
+      let resolvedSize = 0;
+      let resolvedFilename = "";
+      const isDirectStream = Boolean(startData.direct_stream);
+
+      if (isDirectStream) {
+        resolvedSize = typeof startData.filesize === "number" ? startData.filesize : 0;
+        resolvedFilename =
           startData.filename ||
           parseFilenameFromHeader(null, currentVideoTitle, expectedExt);
+      } else {
+        const readyStatus = await waitForServerJob(session.jobId, session);
+        if (session.cancelled) return;
+        resolvedSize = readyStatus && typeof readyStatus.filesize === "number" ? readyStatus.filesize : 0;
+        resolvedFilename =
+          (readyStatus && readyStatus.filename) ||
+          parseFilenameFromHeader(null, currentVideoTitle, expectedExt);
+      }
 
-        showDirectSaveButton(fileUrl, directName, directSize);
+      const isAudioOnly =
+        /\.(m4a|mp3|ogg|opus|wav|aac|flac|weba)$/i.test(resolvedFilename) ||
+        /^(m4a|mp3|ogg|opus|wav|aac|flac|weba)$/i.test(expectedExt || "");
+
+      if (isIOSDevice() && !isAudioOnly) {
+        const canUseShareSheet =
+          supportsIOSFileShare() &&
+          (resolvedSize <= 0 || resolvedSize <= IOS_SHARE_MAX_BYTES);
+
+        if (canUseShareSheet) {
+          await deliverVideoForIOSPhotos(
+            fileUrl,
+            resolvedFilename,
+            resolvedSize,
+            session,
+            isDirectStream
+          );
+          return;
+        }
+
+        showDirectSaveButton(fileUrl, resolvedFilename, resolvedSize, {
+          useFilesLabel: true,
+          hintText: t("progress.ios_chrome_hint"),
+        });
         triggerNativeFileDownload(fileUrl);
         updateProgressUI({
           label: t("progress.ready_native"),
           percent: 100,
           indeterminate: false,
-          sizeText: directSize > 0 ? formatFilesize(directSize) : "",
-          speedEtaText: directName,
+          sizeText: resolvedSize > 0 ? formatFilesize(resolvedSize) : "",
+          speedEtaText: resolvedFilename,
           complete: true,
         });
         return;
       }
 
-      const readyStatus = await waitForServerJob(session.jobId, session);
-      if (session.cancelled) return;
-
-      const filesize = readyStatus && typeof readyStatus.filesize === "number" ? readyStatus.filesize : 0;
-      const readyFilename =
-        (readyStatus && readyStatus.filename) ||
-        parseFilenameFromHeader(null, currentVideoTitle, expectedExt);
-
-      showDirectSaveButton(fileUrl, readyFilename, filesize);
+      showDirectSaveButton(fileUrl, resolvedFilename, resolvedSize);
       triggerNativeFileDownload(fileUrl);
       updateProgressUI({
         label: t("progress.ready_native"),
         percent: 100,
         indeterminate: false,
-        sizeText: filesize > 0 ? formatFilesize(filesize) : "",
-        speedEtaText: readyFilename,
+        sizeText: resolvedSize > 0 ? formatFilesize(resolvedSize) : "",
+        speedEtaText: resolvedFilename,
         complete: true,
       });
     } catch (err) {
@@ -1422,6 +1625,32 @@
       cancelDownloadBtn.addEventListener("click", () => {
         cancelActiveDownload();
         hideProgressPanel();
+      });
+    }
+
+    if (saveToPhotosBtn) {
+      saveToPhotosBtn.addEventListener("click", async () => {
+        if (!readyShareFile || typeof navigator.share !== "function") return;
+        saveToPhotosBtn.classList.remove("is-highlighted");
+        try {
+          await navigator.share({ files: [readyShareFile] });
+          updateProgressUI({
+            label: t("progress.complete"),
+            percent: 100,
+            indeterminate: false,
+            sizeText: readyShareFile.size > 0 ? formatFilesize(readyShareFile.size) : "",
+            speedEtaText: readyShareFile.name,
+            complete: true,
+          });
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            return;
+          }
+          if (iosSaveHint) {
+            iosSaveHint.textContent = t("progress.ios_chrome_hint");
+            iosSaveHint.hidden = false;
+          }
+        }
       });
     }
 
@@ -1545,7 +1774,14 @@
     }
 
     const initialParams = new URLSearchParams(window.location.search);
-    const sharedVideoUrl = (initialParams.get("url") || "").trim();
+    const rawUrlParam = (initialParams.get("url") || "").trim();
+    const rawTextParam = (initialParams.get("text") || "").trim();
+    const textUrlMatch = rawTextParam.match(/https?:\/\/[^\s"'<>]+/i);
+    const sharedVideoUrl = /^https?:\/\//i.test(rawUrlParam)
+      ? rawUrlParam
+      : textUrlMatch
+      ? textUrlMatch[0]
+      : "";
     const autoDownload = initialParams.get("autodownload") === "1";
     const requestedFormat = (initialParams.get("format") || "best").trim() || "best";
 

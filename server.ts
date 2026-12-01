@@ -2740,6 +2740,38 @@ app.get("/robots.txt", async (req: Request, res: Response) => {
   res.type("text/plain; charset=utf-8").send(txt.replaceAll("https://downlofy.com", origin));
 });
 
+app.get(["/manifest.webmanifest", "/manifest.json"], (_req: Request, res: Response) => {
+  res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=3600");
+  res.sendFile(path.join(STATIC_DIR, "manifest.webmanifest"));
+});
+
+app.get("/sw.js", (_req: Request, res: Response) => {
+  res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+  res.setHeader("Service-Worker-Allowed", "/");
+  res.setHeader("Cache-Control", "no-cache");
+  res.sendFile(path.join(STATIC_DIR, "sw.js"));
+});
+
+app.get("/icon.svg", (_req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "public, max-age=86400");
+  res.sendFile(path.join(STATIC_DIR, "icon.svg"));
+});
+
+app.get("/icon-maskable.svg", (_req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "public, max-age=86400");
+  res.sendFile(path.join(STATIC_DIR, "icon-maskable.svg"));
+});
+
+app.get(
+  ["/apple-touch-icon.png", "/pwa-192x192.png", "/pwa-512x512.png", "/pwa-maskable-512x512.png"],
+  (req: Request, res: Response) => {
+    const filename = req.path.replace(/^\/+/, "");
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.sendFile(path.join(STATIC_DIR, filename));
+  }
+);
+
 app.get("/terms", (req: Request, res: Response) => {
   void sendSeoPage(req, res, "terms.html");
 });

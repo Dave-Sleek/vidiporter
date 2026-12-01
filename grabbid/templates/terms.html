@@ -10,6 +10,14 @@
   />
   <meta name="robots" content="index, follow" />
   <meta name="theme-color" content="#2563eb" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Downlofy" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <link rel="canonical" id="canonicalLink" href="https://downlofy.com/terms" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Downlofy" />
@@ -75,6 +83,21 @@
             <option value="zh">&#x1F1E8;&#x1F1F3; 中文</option>
           </select>
         </label>
+
+        <button
+          type="button"
+          id="installAppBtn"
+          class="install-app-btn"
+          aria-label="Install Downlofy app"
+          hidden
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span class="install-app-label" data-i18n="pwa.install">Install App</span>
+        </button>
 
         <button type="button" id="themeToggle" class="theme-toggle" aria-label="Toggle light or dark mode" aria-pressed="false">
           <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -172,7 +195,41 @@
     </div>
   </footer>
 
+  <div id="offlineBanner" class="offline-banner" role="status" aria-live="polite" hidden>
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <line x1="1" y1="1" x2="23" y2="23"></line>
+      <path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"></path>
+      <path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"></path>
+      <path d="M10.71 5.05A16 16 0 0 1 22.58 9"></path>
+      <path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"></path>
+      <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+      <line x1="12" y1="20" x2="12.01" y2="20"></line>
+    </svg>
+    <span data-i18n="pwa.offline">You are offline. Reconnect to fetch or download videos.</span>
+  </div>
+
+  <div id="iosInstallModal" class="pwa-modal" role="dialog" aria-modal="true" aria-labelledby="iosInstallTitle" hidden>
+    <div id="iosInstallBackdrop" class="pwa-modal-backdrop"></div>
+    <div class="pwa-modal-card">
+      <div class="pwa-modal-header">
+        <h2 id="iosInstallTitle" class="pwa-modal-title" data-i18n="pwa.ios_title">Install Downlofy on iPhone</h2>
+        <button type="button" id="iosInstallCloseBtn" class="pwa-modal-close" aria-label="Close">
+          <span aria-hidden="true">&times;</span>
+        </button>
+      </div>
+      <ol class="pwa-ios-steps">
+        <li data-i18n="pwa.ios_step1">Tap the Share button in Safari or Chrome at the bottom or top of your screen.</li>
+        <li data-i18n="pwa.ios_step2">Scroll down and tap "Add to Home Screen".</li>
+        <li data-i18n="pwa.ios_step3">Tap "Add" to launch Downlofy like an app from your Home Screen.</li>
+      </ol>
+      <div class="pwa-modal-footer">
+        <button type="button" class="pwa-modal-done-btn" onclick="document.getElementById('iosInstallCloseBtn').click()" data-i18n="pwa.ios_close">Got it</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/i18n.js"></script>
   <script src="/static/script.js"></script>
+  <script src="/static/pwa.js"></script>
 </body>
 </html>
