@@ -540,7 +540,14 @@ async function ensureYtDlpWorker(): Promise<boolean> {
 
 async function warmYtDlpRuntime(): Promise<void> {
   await Promise.allSettled([
-    ensureFfmpegToolchain(),
+    (async () => {
+      const toolchain = await ensureFfmpegToolchain();
+      if (toolchain.ffmpegPath) {
+        console.log(`[Downlofy] FFmpeg ready: ${toolchain.ffmpegPath}`);
+      } else {
+        console.warn("[Downlofy] WARNING: FFmpeg binary not found; falling back to single-stream formats.");
+      }
+    })(),
     (async () => {
       const startedWorker = await ensureYtDlpWorker().catch(() => false);
       if (!startedWorker) {
@@ -2968,8 +2975,13 @@ app.get("/terms", (req: Request, res: Response) => {
   void sendSeoPage(req, res, "terms.html");
 });
 
-app.get("/healthz", (_req: Request, res: Response) => {
-  res.json({ ok: true });
+app.get("/healthz", async (_req: Request, res: Response) => {
+  const toolchain = await ensureFfmpegToolchain();
+  res.json({
+    ok: true,
+    ffmpeg: Boolean(toolchain.ffmpegPath),
+    ffprobe: Boolean(toolchain.ffprobePath),
+  });
 });
 
 interface TrendingTopicItem {

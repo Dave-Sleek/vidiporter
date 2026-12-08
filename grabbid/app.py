@@ -117,7 +117,78 @@ def is_snapchat_url(raw_url: str | None) -> bool:
         return False
 
 
+_ffmpeg_toolchain_lock = threading.Lock()
+_ffmpeg_toolchain_cache: dict | None = None
+
+
+def _is_executable_file(candidate: str | None) -> bool:
+    return bool(candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK))
+
+
+def _resolve_ffmpeg_toolchain(force_refresh: bool = False) -> dict:
+    global _ffmpeg_toolchain_cache
+    with _ffmpeg_toolchain_lock:
+        if _ffmpeg_toolchain_cache is not None and not force_refresh:
+            return _ffmpeg_toolchain_cache
+
+        env_ffmpeg = (os.environ.get("FFMPEG_BIN") or os.environ.get("FFMPEG_PATH") or "").strip()
+        env_ffprobe = (os.environ.get("FFPROBE_BIN") or os.environ.get("FFPROBE_PATH") or "").strip()
+
+        ffmpeg_candidates = [
+            env_ffmpeg,
+            shutil.which("ffmpeg"),
+            "/usr/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/opt/homebrew/bin/ffmpeg",
+        ]
+        ffmpeg_path = next((p for p in ffmpeg_candidates if _is_executable_file(p)), None)
+
+        sibling_ffprobe = (
+            os.path.join(os.path.dirname(ffmpeg_path), "ffprobe") if ffmpeg_path else None
+        )
+        ffprobe_candidates = [
+            env_ffprobe,
+            sibling_ffprobe,
+            shutil.which("ffprobe"),
+            "/usr/bin/ffprobe",
+            "/usr/local/bin/ffprobe",
+            "/opt/homebrew/bin/ffprobe",
+        ]
+        ffprobe_path = next((p for p in ffprobe_candidates if _is_executable_file(p)), None)
+
+        bin_dir = os.path.dirname(ffmpeg_path) if ffmpeg_path else (os.path.dirname(ffprobe_path) if ffprobe_path else None)
+        if bin_dir:
+            path_parts = [p for p in (os.environ.get("PATH") or "").split(os.pathsep) if p]
+            if bin_dir not in path_parts:
+                os.environ["PATH"] = os.pathsep.join([bin_dir, *path_parts])
+
+        ffmpeg_version = None
+        if ffmpeg_path:
+            try:
+                ver_proc = subprocess.run(
+                    [ffmpeg_path, "-version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if ver_proc.returncode == 0 and ver_proc.stdout:
+                    ffmpeg_version = ver_proc.stdout.splitlines()[0].strip()
+            except Exception:
+                ffmpeg_version = None
+
+        info = {
+            "ffmpeg_path": ffmpeg_path,
+            "ffprobe_path": ffprobe_path,
+            "bin_dir": bin_dir,
+            "ffmpeg_version": ffmpeg_version,
+        }
+        _ffmpeg_toolchain_cache = info
+        return info
+
+
 def get_ytdlp_base_options(url: str | None = None) -> dict:
+    toolchain = _resolve_ffmpeg_toolchain()
     opts: dict = {
         "quiet": True,
         "no_warnings": True,
@@ -133,6 +204,10 @@ def get_ytdlp_base_options(url: str | None = None) -> dict:
         "http_chunk_size": 10485760,
         "cookiefile": _resolve_cookie_file(),
     }
+
+    ffmpeg_location = toolchain.get("bin_dir") or toolchain.get("ffmpeg_path")
+    if ffmpeg_location:
+        opts["ffmpeg_location"] = ffmpeg_location
 
     if is_snapchat_url(url):
         opts["compat_opts"] = {"allow-unsafe-ext"}
@@ -1160,6 +1235,23 @@ def build_format_spec(probe_info: dict | None, format_id: str) -> str:
     return format_id
 
 
+def build_single_stream_fallback_spec(probe_info: dict | None, format_id: str) -> str:
+    if format_id == "hd":
+        return "b[height<=720][ext=mp4]/b[height<=720]/b[ext=mp4]/b"
+    if format_id == "sd":
+        return "b[height<=480][ext=mp4]/b[height<=480]/b[ext=mp4]/b"
+    if format_id == "best":
+        return "b[ext=mp4]/b"
+    for fmt in (probe_info or {}).get("formats") or []:
+        if str(fmt.get("format_id")) == format_id:
+            has_video = bool(fmt.get("vcodec") and fmt.get("vcodec") != "none")
+            has_audio = bool(fmt.get("acodec") and fmt.get("acodec") != "none")
+            if not has_video or has_audio:
+                return format_id
+            break
+    return "b[ext=mp4]/b"
+
+
 def _parse_ffmpeg_time_seconds(raw: str) -> float | None:
     match = re.match(r"^(\d+):(\d+):(\d+(?:\.\d+)?)$", raw.strip())
     if not match:
@@ -1177,9 +1269,13 @@ def probe_media_file(file_path: str) -> dict:
         "height": 0,
         "acodec": None,
     }
+    toolchain = _resolve_ffmpeg_toolchain()
+    ffprobe_bin = toolchain.get("ffprobe_path")
+    if not ffprobe_bin:
+        return fallback
     try:
         proc = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", file_path],
+            [ffprobe_bin, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", file_path],
             capture_output=True,
             text=True,
             timeout=15,
@@ -1294,9 +1390,14 @@ def ensure_mobile_compatible_mp4(
 
     output_path = os.path.join(tmpdir, "mobile_ready.mp4")
 
+    toolchain = _resolve_ffmpeg_toolchain()
+    ffmpeg_bin = toolchain.get("ffmpeg_path")
+    if not ffmpeg_bin:
+        return input_path
+
     def build_args(force_video: bool, force_audio: bool, copy_incompatible_video: bool = False) -> list[str]:
         args = [
-            "ffmpeg",
+            ffmpeg_bin,
             "-y",
             "-i",
             input_path,
@@ -1483,6 +1584,19 @@ def pwa_png_icons():
     resp = send_file(os.path.join(BASE_DIR, "static", filename), mimetype="image/png")
     resp.headers["Cache-Control"] = "public, max-age=86400"
     return resp
+
+
+@app.get("/healthz")
+def healthz():
+    toolchain = _resolve_ffmpeg_toolchain()
+    return jsonify(
+        {
+            "ok": True,
+            "ffmpeg": bool(toolchain.get("ffmpeg_path")),
+            "ffprobe": bool(toolchain.get("ffprobe_path")),
+            "ffmpeg_version": toolchain.get("ffmpeg_version"),
+        }
+    )
 
 
 @app.post("/api/info")
@@ -1918,15 +2032,18 @@ def _run_download_job(job: dict, url: str, format_id: str) -> None:
                     job["eta_seconds"] = None
                     _notify_job(job)
 
+                has_ffmpeg = bool(base_opts.get("ffmpeg_location"))
+                effective_format = format_spec if has_ffmpeg else build_single_stream_fallback_spec(probe_info, format_id)
                 download_opts = {
                     **base_opts,
-                    "format": format_spec,
+                    "format": effective_format,
                     "format_sort": build_format_sort_list(format_id),
-                    "merge_output_format": "mp4/mkv",
                     "outtmpl": os.path.join(tmpdir, "video.%(ext)s"),
                     "progress_hooks": [on_progress],
                     "postprocessor_hooks": [on_postprocess],
                 }
+                if has_ffmpeg:
+                    download_opts["merge_output_format"] = "mp4/mkv"
 
                 info = None
                 if cached_raw_info:
@@ -2352,13 +2469,16 @@ def api_download():
                         os.remove(direct_target)
 
             if not downloaded_path:
+                has_ffmpeg = bool(base_opts.get("ffmpeg_location"))
+                effective_format = format_spec if has_ffmpeg else build_single_stream_fallback_spec(probe_info, format_id)
                 download_opts = {
                     **base_opts,
-                    "format": format_spec,
+                    "format": effective_format,
                     "format_sort": build_format_sort_list(format_id),
-                    "merge_output_format": "mp4/mkv",
                     "outtmpl": os.path.join(tmpdir, "video.%(ext)s"),
                 }
+                if has_ffmpeg:
+                    download_opts["merge_output_format"] = "mp4/mkv"
 
                 info = None
                 if cached_raw_info:
@@ -2714,5 +2834,12 @@ def api_trending():
         return jsonify({"error": "Could not load trending video topics from Gemini right now. Please try again."}), 500
 
 
+_startup_toolchain = _resolve_ffmpeg_toolchain()
+if _startup_toolchain.get("ffmpeg_path"):
+    print(f"[Downlofy] FFmpeg verified: {_startup_toolchain.get('ffmpeg_version') or _startup_toolchain['ffmpeg_path']}", flush=True)
+else:
+    print("[Downlofy] WARNING: FFmpeg not found on PATH; multi-stream merging disabled.", flush=True)
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT") or 5000), debug=False)

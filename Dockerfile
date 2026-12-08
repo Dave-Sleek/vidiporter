@@ -3,6 +3,7 @@ FROM node:22-bookworm-slim
 
 ENV NODE_ENV=production \
     PORT=3000 \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
     YTDLP_BIN=/usr/local/bin/yt-dlp \
     FFMPEG_BIN=/usr/bin/ffmpeg \
     FFPROBE_BIN=/usr/bin/ffprobe
@@ -15,6 +16,11 @@ RUN apt-get update \
        python3 \
     && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp \
     && chmod 0755 /usr/local/bin/yt-dlp \
+    && command -v ffmpeg \
+    && command -v ffprobe \
+    && ffmpeg -version \
+    && ffprobe -version \
+    && yt-dlp --version \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
