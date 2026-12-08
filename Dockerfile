@@ -3,7 +3,9 @@ FROM node:22-bookworm-slim
 
 ENV NODE_ENV=production \
     PORT=3000 \
-    YTDLP_BIN=/usr/local/bin/yt-dlp
+    YTDLP_BIN=/usr/local/bin/yt-dlp \
+    FFMPEG_BIN=/usr/bin/ffmpeg \
+    FFPROBE_BIN=/usr/bin/ffprobe
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

@@ -229,6 +229,156 @@ async function ensureYtDlpRunner(): Promise<{ cmd: string; prefixArgs: string[] 
   return { cmd: bin, prefixArgs: [] };
 }
 
+interface FfmpegToolchain {
+  ffmpegPath: string | null;
+  ffprobePath: string | null;
+  binDir: string | null;
+}
+
+let ffmpegToolchainPromise: Promise<FfmpegToolchain> | null = null;
+
+async function isExecutableFile(candidate: string): Promise<boolean> {
+  if (!candidate) return false;
+  try {
+    const stat = await fsp.stat(candidate);
+    if (!stat.isFile()) return false;
+    try {
+      await fsp.access(candidate, fs.constants.X_OK);
+      return true;
+    } catch {
+      await fsp.chmod(candidate, 0o755).catch(() => {});
+      await fsp.access(candidate, fs.constants.X_OK);
+      return true;
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function findExecutableInSystem(binNames: string[], extraPaths: string[]): Promise<string | null> {
+  const candidates: string[] = [];
+  for (const p of extraPaths) {
+    if (p && !candidates.includes(p)) candidates.push(p);
+  }
+  const pathDirs = (process.env.PATH || "")
+    .split(path.delimiter)
+    .map((d) => d.trim())
+    .filter(Boolean);
+  for (const dir of [...pathDirs, "/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin"]) {
+    for (const name of binNames) {
+      const full = path.join(dir, name);
+      if (!candidates.includes(full)) candidates.push(full);
+    }
+  }
+  for (const candidate of candidates) {
+    if (await isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+async function ensureSymlinkOrCopy(linkPath: string, targetPath: string): Promise<boolean> {
+  try {
+    const existing = await fsp.readlink(linkPath).catch(() => null);
+    if (existing === targetPath) {
+      return true;
+    }
+    await fsp.rm(linkPath, { force: true }).catch(() => {});
+    await fsp.symlink(targetPath, linkPath);
+    return true;
+  } catch {
+    try {
+      await fsp.rm(linkPath, { force: true }).catch(() => {});
+      await fsp.copyFile(targetPath, linkPath);
+      await fsp.chmod(linkPath, 0o755);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function ensureFfmpegToolchain(): Promise<FfmpegToolchain> {
+  if (ffmpegToolchainPromise) return ffmpegToolchainPromise;
+
+  ffmpegToolchainPromise = (async () => {
+    const exeExt = process.platform === "win32" ? ".exe" : "";
+    const ffmpegName = `ffmpeg${exeExt}`;
+    const ffprobeName = `ffprobe${exeExt}`;
+
+    const envFfmpeg = (process.env.FFMPEG_BIN || process.env.FFMPEG_PATH || "").trim();
+    const envFfprobe = (process.env.FFPROBE_BIN || process.env.FFPROBE_PATH || "").trim();
+
+    let ffmpegPath = await findExecutableInSystem([ffmpegName], envFfmpeg ? [envFfmpeg] : []);
+    if (!ffmpegPath) {
+      try {
+        const mod = (await import("ffmpeg-static")) as { default?: string | null };
+        const candidate = typeof mod.default === "string" ? mod.default.trim() : "";
+        if (await isExecutableFile(candidate)) {
+          ffmpegPath = candidate;
+        }
+      } catch {
+        // ffmpeg-static unavailable
+      }
+    }
+
+    const siblingFfprobe = ffmpegPath ? path.join(path.dirname(ffmpegPath), ffprobeName) : "";
+    let ffprobePath = await findExecutableInSystem(
+      [ffprobeName],
+      [envFfprobe, siblingFfprobe].filter(Boolean)
+    );
+    if (!ffprobePath) {
+      try {
+        const mod = (await import("ffprobe-static")) as {
+          path?: string;
+          default?: { path?: string };
+        };
+        const candidate =
+          (typeof mod.path === "string" ? mod.path : mod.default?.path || "").trim();
+        if (await isExecutableFile(candidate)) {
+          ffprobePath = candidate;
+        }
+      } catch {
+        // ffprobe-static unavailable
+      }
+    }
+
+    let binDir: string | null = null;
+    if (
+      ffmpegPath &&
+      ffprobePath &&
+      path.dirname(ffmpegPath) === path.dirname(ffprobePath) &&
+      path.basename(ffmpegPath) === ffmpegName &&
+      path.basename(ffprobePath) === ffprobeName
+    ) {
+      binDir = path.dirname(ffmpegPath);
+    } else if (ffmpegPath || ffprobePath) {
+      const shimDir = path.join(os.tmpdir(), "downlofy_ffmpeg_bin");
+      await fsp.mkdir(shimDir, { recursive: true });
+      if (ffmpegPath) {
+        await ensureSymlinkOrCopy(path.join(shimDir, ffmpegName), ffmpegPath);
+      }
+      if (ffprobePath) {
+        await ensureSymlinkOrCopy(path.join(shimDir, ffprobeName), ffprobePath);
+      }
+      binDir = shimDir;
+    }
+
+    if (binDir) {
+      const currentPath = process.env.PATH || "";
+      const pathParts = currentPath.split(path.delimiter).filter(Boolean);
+      if (!pathParts.includes(binDir)) {
+        process.env.PATH = [binDir, ...pathParts].join(path.delimiter);
+      }
+    }
+
+    return { ffmpegPath, ffprobePath, binDir };
+  })();
+
+  return ffmpegToolchainPromise;
+}
+
 const YTDLP_WORKER_PY = `
 import json, sys, threading
 from concurrent.futures import ThreadPoolExecutor
@@ -389,10 +539,15 @@ async function ensureYtDlpWorker(): Promise<boolean> {
 }
 
 async function warmYtDlpRuntime(): Promise<void> {
-  const startedWorker = await ensureYtDlpWorker().catch(() => false);
-  if (!startedWorker) {
-    await ensureYtDlpBinary().catch(() => {});
-  }
+  await Promise.allSettled([
+    ensureFfmpegToolchain(),
+    (async () => {
+      const startedWorker = await ensureYtDlpWorker().catch(() => false);
+      if (!startedWorker) {
+        await ensureYtDlpBinary().catch(() => {});
+      }
+    })(),
+  ]);
 }
 
 async function extractViaYtDlpWorker(url: string): Promise<RawYtDlpInfo> {
@@ -1231,23 +1386,30 @@ interface MediaProbeInfo {
   audioCodec: string | null;
 }
 
-function probeMediaFile(filePath: string): Promise<MediaProbeInfo> {
+async function probeMediaFile(filePath: string): Promise<MediaProbeInfo> {
+  const emptyProbe: MediaProbeInfo = {
+    durationSec: 0,
+    videoCodec: null,
+    videoPixFmt: null,
+    videoTag: null,
+    videoWidth: 0,
+    videoHeight: 0,
+    audioCodec: null,
+  };
+  const toolchain = await ensureFfmpegToolchain();
+  const ffprobeBin = toolchain.ffprobePath;
+  if (!ffprobeBin) {
+    return emptyProbe;
+  }
+
   return new Promise((resolve) => {
     execFile(
-      "ffprobe",
+      ffprobeBin,
       ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", filePath],
       { maxBuffer: 5 * 1024 * 1024, timeout: 15_000 },
       (err, stdout) => {
         if (err || !stdout) {
-          resolve({
-            durationSec: 0,
-            videoCodec: null,
-            videoPixFmt: null,
-            videoTag: null,
-            videoWidth: 0,
-            videoHeight: 0,
-            audioCodec: null,
-          });
+          resolve(emptyProbe);
           return;
         }
         try {
@@ -1276,29 +1438,27 @@ function probeMediaFile(filePath: string): Promise<MediaProbeInfo> {
             audioCodec: aStream?.codec_name ? aStream.codec_name.toLowerCase() : null,
           });
         } catch {
-          resolve({
-            durationSec: 0,
-            videoCodec: null,
-            videoPixFmt: null,
-            videoTag: null,
-            videoWidth: 0,
-            videoHeight: 0,
-            audioCodec: null,
-          });
+          resolve(emptyProbe);
         }
       }
     );
   });
 }
 
-function runFfmpegCommand(
+async function runFfmpegCommand(
   args: string[],
   durationSec: number,
   onProgress?: (pct: number) => void,
   registerChild?: (child: ChildProcess | null) => void
 ): Promise<void> {
+  const toolchain = await ensureFfmpegToolchain();
+  const ffmpegBin = toolchain.ffmpegPath;
+  if (!ffmpegBin) {
+    throw new Error("ffmpeg binary is not available.");
+  }
+
   return new Promise((resolve, reject) => {
-    const child = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(ffmpegBin, args, { stdio: ["ignore", "pipe", "pipe"] });
     registerChild?.(child);
     let stdoutBuf = "";
     let stderrBuf = "";
@@ -1393,6 +1553,10 @@ async function ensureMobileCompatibleMp4(
   registerChild?: (child: ChildProcess | null) => void,
   qualityMode: QualityMode = "original"
 ): Promise<string> {
+  const toolchain = await ensureFfmpegToolchain();
+  if (!toolchain.ffmpegPath || !toolchain.ffprobePath) {
+    return inputPath;
+  }
   const probe = await probeMediaFile(inputPath);
   if (!probe.videoCodec) {
     // Audio-only file: leave container as downloaded (m4a/mp3/webm)
@@ -2026,6 +2190,27 @@ function buildFormatSpec(probeInfo: RawYtDlpInfo | null, formatId: string): stri
   return formatId;
 }
 
+function buildSingleStreamFallbackSpec(probeInfo: RawYtDlpInfo | null, formatId: string): string {
+  if (formatId === "hd") {
+    return "b[height<=720][ext=mp4]/b[height<=720]/b[ext=mp4]/b";
+  }
+  if (formatId === "sd") {
+    return "b[height<=480][ext=mp4]/b[height<=480]/b[ext=mp4]/b";
+  }
+  if (formatId === "best") {
+    return "b[ext=mp4]/b";
+  }
+  const targetFmt = (probeInfo?.formats || []).find((f) => String(f.format_id) === formatId);
+  if (targetFmt) {
+    const hasVideo = Boolean(targetFmt.vcodec && targetFmt.vcodec !== "none");
+    const hasAudio = Boolean(targetFmt.acodec && targetFmt.acodec !== "none");
+    if (!hasVideo || hasAudio) {
+      return formatId;
+    }
+  }
+  return "b[ext=mp4]/b";
+}
+
 function serializeJobStatus(job: DownloadJob) {
   return {
     job_id: job.id,
@@ -2474,7 +2659,7 @@ async function runDownloadJob(job: DownloadJob, url: string, formatId: string): 
         );
       }
     } else {
-      const runner = await ensureYtDlpRunner();
+      const [runner, toolchain] = await Promise.all([ensureYtDlpRunner(), ensureFfmpegToolchain()]);
       if (job.aborted) return;
 
       const baseArgs = getBaseYtDlpArgs(url);
@@ -2491,7 +2676,14 @@ async function runDownloadJob(job: DownloadJob, url: string, formatId: string): 
         resolvedTitle = probeInfo.title;
       }
 
-      const formatSpec = buildFormatSpec(probeInfo, formatId);
+      const hasFfmpeg = Boolean(toolchain.ffmpegPath);
+      const formatSpec = hasFfmpeg
+        ? buildFormatSpec(probeInfo, formatId)
+        : buildSingleStreamFallbackSpec(probeInfo, formatId);
+      const ffmpegLocation = toolchain.binDir || toolchain.ffmpegPath;
+      const ffmpegArgs = ffmpegLocation ? ["--ffmpeg-location", ffmpegLocation] : [];
+      const mergeArgs = hasFfmpeg ? ["--merge-output-format", "mp4/mkv"] : [];
+
       job.stage = "downloading";
       job.percent = 0;
       notifyJobListeners(job);
@@ -2541,6 +2733,7 @@ async function runDownloadJob(job: DownloadJob, url: string, formatId: string): 
             ...runner.prefixArgs,
             ...baseArgs,
             ...fastArgs,
+            ...ffmpegArgs,
             "--progress",
             "--newline",
             "--progress-delta",
@@ -2553,8 +2746,7 @@ async function runDownloadJob(job: DownloadJob, url: string, formatId: string): 
             buildFormatSortArg(formatId),
             "-f",
             formatSpec,
-            "--merge-output-format",
-            "mp4/mkv",
+            ...mergeArgs,
             ...(needInfoJson ? ["--write-info-json"] : []),
             "-o",
             outtmpl,
@@ -3677,7 +3869,7 @@ app.post("/api/download", async (req: Request, res: Response) => {
         await downloadDirectStreamWithProgress(freshChosen.directUrl, rawPath);
       }
     } else {
-      const runner = await ensureYtDlpRunner();
+      const [runner, toolchain] = await Promise.all([ensureYtDlpRunner(), ensureFfmpegToolchain()]);
       const baseArgs = getBaseYtDlpArgs(url);
 
       const isPresetFormat = formatId === "best" || formatId === "hd" || formatId === "sd";
@@ -3690,7 +3882,13 @@ app.post("/api/download", async (req: Request, res: Response) => {
       if (probeInfo?.title) {
         resolvedTitle = probeInfo.title;
       }
-      const formatSpec = buildFormatSpec(probeInfo, formatId);
+      const hasFfmpeg = Boolean(toolchain.ffmpegPath);
+      const formatSpec = hasFfmpeg
+        ? buildFormatSpec(probeInfo, formatId)
+        : buildSingleStreamFallbackSpec(probeInfo, formatId);
+      const ffmpegLocation = toolchain.binDir || toolchain.ffmpegPath;
+      const ffmpegArgs = ffmpegLocation ? ["--ffmpeg-location", ffmpegLocation] : [];
+      const mergeArgs = hasFfmpeg ? ["--merge-output-format", "mp4/mkv"] : [];
 
       let directSucceeded = false;
       const directCandidate = resolveDirectProgressiveDownload(probeInfo, formatId, url);
@@ -3726,12 +3924,12 @@ app.post("/api/download", async (req: Request, res: Response) => {
             ...runner.prefixArgs,
             ...baseArgs,
             ...fastArgs,
+            ...ffmpegArgs,
             "-S",
             buildFormatSortArg(formatId),
             "-f",
             formatSpec,
-            "--merge-output-format",
-            "mp4/mkv",
+            ...mergeArgs,
             ...(needInfoJson ? ["--write-info-json"] : []),
             "-o",
             outtmpl,
