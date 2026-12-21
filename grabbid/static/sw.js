@@ -1,4 +1,4 @@
-const CACHE_VERSION = "downlofy-pwa-v1";
+const CACHE_VERSION = "downlofy-pwa-v2";
 const SHELL_ASSETS = [
   "/",
   "/how-to-use",
@@ -10,7 +10,7 @@ const SHELL_ASSETS = [
   "/pwa-192x192.png",
   "/pwa-512x512.png",
   "/apple-touch-icon.png",
-  "/static/style.css",
+  "/static/style.css?v=2",
   "/static/qr.js",
   "/static/i18n.js",
   "/static/script.js",
